@@ -1,6 +1,6 @@
 # ESP-Prog-2 Flasher
 
-A `uv`-run Python **TUI/CLI** (v3.5.0) for flashing Normal Corporation's boards. A
+A `uv`-run Python **TUI/CLI** (v4.0.0) for flashing Normal Corporation's boards. A
 keyboard-driven dashboard (or headless flags) covers four jobs:
 
 ![ESP-Prog-2 Flasher dashboard: filter, "/" commands, SOLO flash wizard, run view](docs/images/tui-demo.gif)
@@ -379,10 +379,10 @@ board, a partition table per flash layout, `manifest.json`) plus the board's
 `cancfg`. `--port` is required and never auto-detected; see
 [Which port to pass](#which-port-to-pass).
 
-**3.5.0 needs the c-cpp-esp32-v1.4.0 release.** Its default bundle tag is
-`c-cpp-esp32-v1.4.0`; until that Embedded-CAN-Bootloaders release is
-published, the default fetch fails, so pass `--bundle-tag c-cpp-esp32-v1.3.0`
-(ODU and IDU only) or `--bundle` with an unzipped bundle.
+**The default bundle tag is `c-cpp-esp32-v1.4.0`** (since 3.5.0), the first
+Embedded-CAN-Bootloaders release with the Interaction images. To flash an
+older bundle pass `--bundle-tag c-cpp-esp32-v1.3.0` (ODU and IDU only) or
+`--bundle` with an unzipped bundle.
 
 `cancfg` (`0x11000`, 4 KB) holds the 80-byte v2 device config block (name and
 CAN ID pair), then at `+0x50` a **board-profile record**, then `0xFF`. Older
