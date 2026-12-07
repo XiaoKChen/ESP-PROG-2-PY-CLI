@@ -155,8 +155,10 @@ The TUI remembers its choices between launches in one JSON file per user:
   default (the bundled image, or empty) with one `!` status line; so does a saved
   `dfu_minima.hex`, the bootloader bundled before `bootloader-uno_r4.hex`. The
   bundled images themselves are not saved as paths, so they always follow the
-  current build. A saved setting this version no longer has (the old Embassy
-  toggle) is ignored. A corrupt file
+  current build. A saved setting this version no longer has is ignored; a
+  saved Embassy toggle that was on gives one `!` line at the next launch (kept
+  in full in the session log, `/ l`), because the app now flashes at `0x4000`
+  instead of `0x8000`. A corrupt file
   is ignored with a `!` line and replaced on the next save. A file from a newer
   version, or in an unknown format, is ignored and never overwritten; `/ c`
   deletes it.
@@ -174,7 +176,7 @@ browser.
 | Target | The wizard asks |
 |---|---|
 | RA4M1 bootloader | the `.hex` (bundled `bootloader-uno_r4.hex` by default); the USB device: *Keep bootloader default* (no config block), a known device (its CAN IDs are fixed from the board table) or *Custom…* (a name and an optional CAN ID pair, both or neither); the USB manufacturer |
-| RA4M1 application | the `.bin`; it is written at `0x4000` |
+| RA4M1 application | the `.bin`. The TUI always writes it at `0x4000`; a board still on the first 32 KB Embassy bootloader needs the headless `--flash-app … --app-address 0x8000` instead |
 | PSoC 6 | the `.hex` (the bundled full image by default); see [below](#psoc-6-idu-radar) |
 | SOLO board | the board's own port, picked from the detected ports (the ESP-Prog-2 bridge is marked as not a SOLO board) or typed; the bundle source. The app, migrate flag and manufacturer come from `/ a`, `/ m` and `/ e` |
 | ESP-Prog-2 | nothing: the bundled `esp-prog2.bin` goes to the ESP-Prog-2's serial port |
@@ -244,7 +246,7 @@ uv run esp-prog2-flasher --flash --product "IDU Controller" --manufacturer "Acme
 uv run esp-prog2-flasher --flash --product "My Custom Board" --boot-cmd-id 0x700 --boot-reply-id 0x701
 
 uv run esp-prog2-flasher --flash-app path/to/firmware.bin        # flash an app .bin to the RA4M1 app region (0x4000), erase the metadata block at 0x3F800
-uv run esp-prog2-flasher --flash-app path/to/firmware.bin --app-address 0x9000   # override the base address; skips the 0x3F800 erase (the image may still cover it); the address must be at least 0x4000 and the image must end by 0x40000, or nothing is flashed
+uv run esp-prog2-flasher --flash-app path/to/firmware.bin --app-address 0x8000   # override the base address, here for a board still on the first 32 KB Embassy bootloader; skips the 0x3F800 erase (the image may still cover it); the address must be at least 0x4000 and the image must end by 0x40000, or nothing is flashed
 
 uv run esp-prog2-flasher --detect --psoc6   # detect a PSoC 6 target (IDU Radar) instead of the RA4M1
 uv run esp-prog2-flasher --flash-psoc6      # flash the PSoC 6 with the bundled hex (bootloader + App1)
