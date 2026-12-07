@@ -6,8 +6,9 @@ functions over one versioned JSON file in the platform config directory, plus th
 turn what was read back into usable state. app.py calls it and decides when.
 
 Owns:        the file location, STATE_VERSION, the JSON shape and its validation, the atomic
-             write, the fallback of saved paths that no longer exist, and the replacement of a
-             saved bundled-asset path that is transient (PyInstaller temp dir) or legacy.
+             write, the fallback of saved paths that no longer exist, the replacement of a
+             saved bundled-asset path that is transient (PyInstaller temp dir) or legacy, and
+             the notice for a saved setting that was removed and whose loss changes a flash.
 Not here:    when to load or save, and the status lines (../app.py); what Settings and
              RecentRun mean (flows.py, targets.py).
 Invariants:  nothing sensitive is stored: ports, paths, names, CAN IDs and run results only.
@@ -74,6 +75,13 @@ _KNOWN_DEVICES: Final[frozenset[str]] = frozenset(
 _OPERATIONS: Final[dict[str, Operation]] = {name: name for name in get_args(Operation)}
 _TARGETS: Final[dict[str, Target]] = {t.key: t for g in TARGET_GROUPS for t in g.targets}
 _CUSTOM_ONLY_FIELDS: Final[tuple[str, ...]] = ("boot_cmd_id", "boot_reply_id")
+# Up to v3.5.0 the setting "embassy": true put the RA4M1 app at 0x8000, above the first
+# Embassy bootloader. Dropping it silently would flash such a board's app over its bootloader.
+_REMOVED_EMBASSY_SETTING: Final[str] = "embassy"
+REMOVED_EMBASSY_NOTICE: Final[str] = (
+    "Embassy 0x8000 setting removed: the app now flashes at 0x4000; a board on the first "
+    "32 KB Embassy bootloader needs --app-address 0x8000 from the command line."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +101,7 @@ class LoadResult:
     state: SavedState | None
     problem: str | None = None  # one line for the "!" status; None when missing or loaded
     overwritable: bool = True  # False: a newer or foreign file that saving must leave alone
+    notice: str | None = None  # one line for the "!" status about the state that was loaded
 
 
 def default_state_path(env: Mapping[str, str] | None = None, windows: bool | None = None) -> Path:
@@ -127,7 +136,9 @@ def load_state(path: Path) -> LoadResult:
             f"Saved state is from a newer version ({version}), using defaults and leaving it alone",
             False,
         )
-    return LoadResult(_state_from_json(data))
+    saved = data.get("settings")
+    embassy = isinstance(saved, dict) and saved.get(_REMOVED_EMBASSY_SETTING) is True
+    return LoadResult(_state_from_json(data), notice=REMOVED_EMBASSY_NOTICE if embassy else None)
 
 
 def save_state(path: Path, state: SavedState) -> None:
@@ -236,7 +247,8 @@ def _state_from_json(data: dict[str, Any]) -> SavedState:
 def _settings_from_json(data: dict[str, Any]) -> Settings:
     """Settings from the saved fields; a field of the wrong type keeps its default.
 
-    A saved key that is not a Settings field (a setting a later version removed) is ignored.
+    A saved key that is not a Settings field (a setting a later version removed) is ignored;
+    load_state reports the one whose loss matters.
     """
     defaults = Settings()
     saved = data.get("settings")

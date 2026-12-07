@@ -113,8 +113,7 @@ class BootFlashJob:
 
 @dataclass(frozen=True, slots=True)
 class AppFlashJob:
-    bin_path: Path
-    base_address: int
+    bin_path: Path  # always written at flasher.APP_BASE_ADDRESS
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,7 +507,7 @@ def app_flash_flow(settings: Settings) -> JobFlow:
 
     def resolve(answers: Answers) -> tuple[Settings, Job]:
         updated = replace(settings, app_bin=answers.get("image", settings.app_bin))
-        return updated, AppFlashJob(Path(updated.app_bin), flasher.APP_BASE_ADDRESS)
+        return updated, AppFlashJob(Path(updated.app_bin))
 
     subtitle = f"RA4M1 ({flasher.TARGET_TYPE}) over SWD, above the bootloader"
     return _job_flow("Flash the RA4M1 application", subtitle, steps, resolve)
@@ -724,18 +723,13 @@ def _migration_range() -> str:
     return f"0x{start:X}–0x{start + flasher.STOCK_MIGRATION_ERASE_SIZE - 1:X}"
 
 
-def _app_metadata_text(base_address: int, image_size: int) -> str:
+def _app_metadata_text(image_size: int) -> str:
+    """What an app flash at ``APP_BASE_ADDRESS`` does to the bootloader's metadata block."""
+    if flasher.ra4m1_metadata_action(flasher.APP_BASE_ADDRESS, image_size) == "covered":
+        return "overwritten by the image; the bootloader sees it unvalidated"
     start = flasher.RA4M1_METADATA_ADDRESS
-    match flasher.ra4m1_metadata_action(base_address, image_size):
-        case "erase":
-            end = start + flasher.RA4M1_METADATA_SIZE - 1
-            return f"0x{start:X}–0x{end:X} erased so the bootloader boots the new app"
-        case "covered" if base_address == flasher.APP_BASE_ADDRESS:
-            return "overwritten by the image; the bootloader sees it unvalidated"
-        case "covered":
-            return f"0x{start:X} overwritten by the image; not erased separately"
-        case "keep":
-            return f"0x{start:X} left as is (non-default address)"
+    end = start + flasher.RA4M1_METADATA_SIZE - 1
+    return f"0x{start:X}–0x{end:X} erased so the bootloader boots the new app"
 
 
 def summary(job: Job) -> Confirm:
@@ -760,7 +754,7 @@ def summary(job: Job) -> Confirm:
             return Confirm("Flash the RA4M1 bootloader", tuple(rows), "Flash")
         case AppFlashJob():
             size = job.bin_path.stat().st_size
-            base = job.base_address
+            base = flasher.APP_BASE_ADDRESS
             rows = [
                 ("Chip", f"RA4M1 ({flasher.TARGET_TYPE}) over SWD"),
                 ("Image", str(job.bin_path)),
@@ -773,7 +767,7 @@ def summary(job: Job) -> Confirm:
             rows += [
                 ("Address", f"0x{base:X}–0x{base + size - 1:X} ({size} bytes)"),
                 ("Erase", f"those sectors only; the bootloader below 0x{base:X} is kept"),
-                ("Metadata", _app_metadata_text(base, size)),
+                ("Metadata", _app_metadata_text(size)),
             ]
             return Confirm("Flash the RA4M1 application", tuple(rows), "Flash")
         case Psoc6FlashJob():

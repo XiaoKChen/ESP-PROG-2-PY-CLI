@@ -25,9 +25,11 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               _check_metadata_sector refusing a missing region or a sector other than 2 KB,
               check_app_range (below the app base, past code-flash end, an empty image, a
               negative address, and the
-              issue #39 metadata-sized image), flash_app refusing each before any probe is chosen,
-              flash_app (pyOCD faked) programming at the given base and erasing the metadata
-              block at 0x4000 but not at 0x8000,
+              issue #39 metadata-sized image), flash_app refusing each before any probe is chosen
+              and before it logs anything,
+              flash_app (pyOCD faked) programming the file's bytes at the given base with a
+              sector erase, then sector-erasing the metadata block at 0x4000 but not at 0x8000
+              nor when the image reaches the block,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -40,6 +42,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -1214,43 +1217,50 @@ def test_flash_app_refuses_a_bad_address_before_choosing_a_probe(
     monkeypatch.setattr("esp_prog2_flasher.flasher._choose_raw", fail_if_called)
     image = tmp_path / "app.bin"
     image.write_bytes(bytes(image_size))
+    logged: list[str] = []
 
     with pytest.raises(AppRangeError):
-        flash_app(image, base_address=base_address)
+        flash_app(image, base_address=base_address, log=logged.append)
+    assert logged == []
 
 
 _METADATA_RANGE = (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_ADDRESS + RA4M1_METADATA_SIZE)
+_METADATA_ERASE = ("erase", "sector", [_METADATA_RANGE])
 
 
 @pytest.mark.parametrize(
-    ("base_address", "erases"),
-    [(APP_BASE_ADDRESS, [_METADATA_RANGE]), (0x8000, [])],
-    ids=["default-base-erases", "0x8000-keeps"],
+    ("base_address", "image_size", "after_program"),
+    [
+        (APP_BASE_ADDRESS, 1024, [_METADATA_ERASE]),
+        (0x8000, 1024, []),
+        (APP_BASE_ADDRESS, RA4M1_METADATA_ADDRESS - APP_BASE_ADDRESS + 1, []),
+    ],
+    ids=["default-base-erases", "0x8000-keeps", "image-reaches-the-block"],
 )
-def test_flash_app_programs_at_the_base_and_erases_the_metadata_block_only_at_the_default(
+def test_flash_app_programs_the_image_then_erases_the_metadata_block_only_when_it_should(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     base_address: int,
-    erases: list[tuple[int, int]],
+    image_size: int,
+    after_program: list[tuple[object, ...]],
 ) -> None:
-    programmed: list[int] = []
-    erased: list[tuple[int, int]] = []
+    events: list[tuple[object, ...]] = []
 
     class FakeProgrammer:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            pass
+        def __init__(self, _session: object, chip_erase: str, **_kwargs: object) -> None:
+            self.chip_erase = chip_erase
 
-        def program(self, _file: object, file_format: str, base_address: int) -> None:
-            programmed.append(base_address)
+        def program(self, file: io.BytesIO, file_format: str, base_address: int) -> None:
+            events.append(("program", file_format, base_address, file.read(), self.chip_erase))
 
     class FakeEraser:
         Mode = SimpleNamespace(SECTOR="sector")
 
-        def __init__(self, *_args: object) -> None:
-            pass
+        def __init__(self, _session: object, mode: str) -> None:
+            self.mode = mode
 
         def erase(self, ranges: list[tuple[int, int]]) -> None:
-            erased.extend(ranges)
+            events.append(("erase", self.mode, list(ranges)))
 
     session = _session_with_region(_flash_region(RA4M1_METADATA_SIZE))
     session.open = session.close = lambda: None
@@ -1260,12 +1270,14 @@ def test_flash_app_programs_at_the_base_and_erases_the_metadata_block_only_at_th
     monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", FakeProgrammer)
     monkeypatch.setattr("pyocd.flash.eraser.FlashEraser", FakeEraser)
     image = tmp_path / "app.bin"
-    image.write_bytes(bytes(1024))
+    data = bytes(index % 251 for index in range(image_size))
+    image.write_bytes(data)
+    logged: list[str] = []
 
-    flash_app(image, base_address=base_address)
+    flash_app(image, base_address=base_address, log=logged.append)
 
-    assert programmed == [base_address]
-    assert erased == erases
+    assert events == [("program", "bin", base_address, data, "sector"), *after_program]
+    assert logged[0] == "Keeping the bootloader below 0x4000."
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in

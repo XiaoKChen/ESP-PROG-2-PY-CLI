@@ -612,8 +612,8 @@ def flash_app(
         raise FileNotFoundError(f"Application file not found: {bin_path}")
     data = bin_path.read_bytes()
     image_size = len(data)
-    _log(f"Keeping the bootloader below 0x{APP_BASE_ADDRESS:X}.")
     check_app_range(base_address, image_size)
+    _log(f"Keeping the bootloader below 0x{APP_BASE_ADDRESS:X}.")
 
     probe = _choose_raw(unique_id)
     if probe is None:

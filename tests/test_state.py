@@ -6,7 +6,8 @@ Covers:       default_state_path per platform; save/load round trip of settings,
               Recent runs, selection and folded groups; a missing file; corrupt, foreign and
               future-version files being ignored with a reason and left alone; fields of the
               wrong type keeping their defaults; a file from a release that still had the
-              removed embassy setting loading at the default app base; custom-only CAN IDs;
+              removed embassy setting loading without it, with a notice only when it was true
+              and none after the next save; custom-only CAN IDs;
               atomic writes leaving no
               temp file; forget_state; restore_settings falling back for vanished paths,
               replacing a PyInstaller temp image silently and the legacy bundled bootloader with a
@@ -25,15 +26,8 @@ from pathlib import Path
 
 import pytest
 
-from esp_prog2_flasher import flasher
 from esp_prog2_flasher.tui import state
-from esp_prog2_flasher.tui.flows import (
-    CUSTOM_DEVICE,
-    AppFlashJob,
-    Settings,
-    app_flash_flow,
-    remember_picked_files,
-)
+from esp_prog2_flasher.tui.flows import CUSTOM_DEVICE, Settings, remember_picked_files
 from esp_prog2_flasher.tui.targets import (
     MAX_RECENT_FILES,
     MAX_RECENTS,
@@ -184,7 +178,7 @@ def test_wrong_typed_or_unknown_fields_keep_their_defaults(path: Path) -> None:
 
 
 @pytest.mark.parametrize("embassy", [True, False])
-def test_a_file_with_the_removed_embassy_setting_loads_at_the_default_app_base(
+def test_a_file_with_the_removed_embassy_setting_loads_and_gives_a_notice_only_when_true(
     path: Path, embassy: bool
 ) -> None:
     path.parent.mkdir(parents=True)
@@ -194,10 +188,10 @@ def test_a_file_with_the_removed_embassy_setting_loads_at_the_default_app_base(
     assert result.problem is None and result.overwritable
     assert result.state is not None
     assert result.state.settings == replace(Settings(), app_bin="app.bin", solo_tag="v2")
-    _settings, job = app_flash_flow(result.state.settings).resolve({})
-    assert job == AppFlashJob(Path("app.bin"), flasher.APP_BASE_ADDRESS)
+    assert result.notice == (state.REMOVED_EMBASSY_NOTICE if embassy else None)
     state.save_state(path, result.state)
     assert "embassy" not in json.loads(path.read_text(encoding="utf-8"))["settings"]
+    assert state.load_state(path).notice is None
 
 
 def test_recents_beyond_the_limit_are_dropped(path: Path) -> None:
