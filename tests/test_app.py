@@ -11,16 +11,18 @@ Covers:       mounting at 80x24 and 120x40 with every panel and every target's d
               SOLO flash wizard (n/esc cancel, y flashes like
               cli.py's --flash-solo), provision and read config like --provision-node and
               --read-node-config; the RA4M1 bootloader wizard with a known and a custom device;
-              the RA4M1 app flash confirm's Metadata row (erase, covered, keep) on one line of
+              the RA4M1 app flash confirm's Metadata row (erase, covered) on one line of
               the 80x24 confirm pane, its Refused row (no Address or Metadata, no y hint, y
-              ignored, n closes) for an image outside the bootloader's app range, also when only
-              the Embassy bootloader rules it out, and the app flow storing the bootloader choice
-              with the chosen base;
+              ignored, n closes) for an image outside the bootloader's app range, the app
+              flow having the image as its only step, and the app wizard's y flashing that
+              image at the default base;
               shift+tab and "/" typed into a field; the browser's filter and pick; a finished
               run's Recent row and status; the help table built from the command table; the
               busy guard; ctrl+c; the terminal theme choice; the saved state (restore on launch,
               saves as things change, a Recent row and recent files surviving a restart, corrupt,
-              newer and vanished-path handling, the forget command and no_state).
+              newer and vanished-path handling, a saved Embassy setting's notice shown once
+              beside a vanished-path notice and kept whole in the log, the forget command and
+              no_state).
 Not covered:  the flasher calls themselves (tests/test_flasher.py, tests/test_psoc6.py), the
               Windows drive list, spinner animation and exact colours.
 See also:     src/esp_prog2_flasher/app.py, src/esp_prog2_flasher/tui/
@@ -29,6 +31,7 @@ See also:     src/esp_prog2_flasher/app.py, src/esp_prog2_flasher/tui/
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import threading
 from collections.abc import Awaitable, Callable
@@ -39,6 +42,7 @@ from pathlib import Path
 import pytest
 from rich.cells import cell_len
 from textual.pilot import Pilot
+from textual.widgets import RichLog
 
 from esp_prog2_flasher import flasher
 from esp_prog2_flasher.app import FlasherApp
@@ -239,30 +243,20 @@ _METADATA_START = f"0x{flasher.RA4M1_METADATA_ADDRESS:X}"
 
 
 @pytest.mark.parametrize(
-    ("base_address", "image_size", "metadata"),
+    ("image_size", "metadata"),
     [
-        (
-            flasher.APP_BASE_ADDRESS,
-            1024,
-            f"{_METADATA_START}–0x3FFFF erased so the bootloader boots the new app",
-        ),
-        (
-            flasher.APP_BASE_ADDRESS,
-            0x3B801,
-            "overwritten by the image; the bootloader sees it unvalidated",
-        ),
-        (0x8000, 0x38000, f"{_METADATA_START} overwritten by the image; not erased separately"),
-        (0x8000, 1024, f"{_METADATA_START} left as is (non-default address)"),
+        (1024, f"{_METADATA_START}–0x3FFFF erased so the bootloader boots the new app"),
+        (0x3B801, "overwritten by the image; the bootloader sees it unvalidated"),
     ],
-    ids=["erase", "covered", "covered-non-default", "keep"],
+    ids=["erase", "covered"],
 )
 def test_app_flash_confirm_says_what_happens_to_the_metadata_block_on_one_line(
-    base_address: int, image_size: int, metadata: str, tmp_path: Path
+    image_size: int, metadata: str, tmp_path: Path
 ) -> None:
     image = tmp_path / "app.bin"
     with image.open("wb") as file:
         file.truncate(image_size)
-    confirm = flows.summary(AppFlashJob(image, base_address, embassy=False))
+    confirm = flows.summary(AppFlashJob(image))
     assert dict(confirm.rows)["Metadata"] == metadata
 
     async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
@@ -279,8 +273,8 @@ def test_app_flash_confirm_says_what_happens_to_the_metadata_block_on_one_line(
 def test_app_flash_confirm_refuses_an_out_of_range_image_and_ignores_y(tmp_path: Path) -> None:
     image = tmp_path / "app.bin"
     with image.open("wb") as file:
-        file.truncate(0x38001)
-    confirm = flows.summary(AppFlashJob(image, flows.Settings(embassy=True).app_base_address, True))
+        file.truncate(flasher.RA4M1_CODE_FLASH_END - flasher.APP_BASE_ADDRESS + 1)
+    confirm = flows.summary(AppFlashJob(image))
     labels = [label for label, _ in confirm.rows]
     assert "Refused" in labels
     assert "Address" not in labels and "Metadata" not in labels
@@ -306,31 +300,41 @@ def test_app_flash_confirm_refuses_an_out_of_range_image_and_ignores_y(tmp_path:
     run_app(check)
 
 
-@pytest.mark.parametrize(
-    ("saved_embassy", "answer", "embassy", "base_address"),
-    [(False, "0x8000", True, 0x8000), (True, "0x4000", False, 0x4000)],
-    ids=["picks-embassy", "picks-c"],
-)
-def test_app_flash_flow_stores_the_bootloader_choice_with_the_chosen_base(
-    saved_embassy: bool, answer: str, embassy: bool, base_address: int
-) -> None:
-    flow = flows.app_flash_flow(Settings(embassy=saved_embassy))
-    _settings, job = flow.resolve({"image": "app.bin", "base": answer})
-    assert isinstance(job, AppFlashJob)
-    assert job.embassy is embassy
-    assert job.base_address == base_address
+def test_app_flash_flow_has_the_image_as_its_only_step_and_resolves_to_it() -> None:
+    flow = flows.app_flash_flow(Settings())
+    assert [step.key for step in flow.spec.steps({})] == ["image"]
+    _settings, job = flow.resolve({"image": "app.bin"})
+    assert job == AppFlashJob(Path("app.bin"))
 
 
-def test_app_flash_confirm_refuses_an_image_that_only_the_embassy_bootloader_rules_out(
-    tmp_path: Path,
+def test_app_wizard_yes_flashes_the_image_at_the_default_base(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    detect_ra4m1(monkeypatch)
+    flash_app_signature = inspect.signature(flasher.flash_app)
+    calls = record_calls(monkeypatch, "flash_app")
     image = tmp_path / "app.bin"
-    with image.open("wb") as file:
-        file.truncate(0x100)
-    confirm = flows.summary(AppFlashJob(image, flasher.APP_BASE_ADDRESS, embassy=True))
-    assert not confirm.actionable
-    refused = dict(confirm.rows)["Refused"]
-    assert "Embassy bootloader" in refused
+    image.write_bytes(bytes(1024))
+    state_file = tmp_path / "state.json"
+    save(state_file, settings=replace(Settings(), app_bin=str(image)))
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await settle(app, pilot)
+        await type_text(pilot, "application")
+        await pilot.press("enter", "enter")  # open the wizard, accept the saved image
+        rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
+        assert rows["Address"].startswith(f"0x{flasher.APP_BASE_ADDRESS:X}–")
+        await pilot.press("y")
+        await settle(app, pilot)
+        assert len(calls) == 1
+        *args, kwargs = calls[0]
+        assert isinstance(kwargs, dict)
+        call = flash_app_signature.bind(*args, **kwargs)
+        call.apply_defaults()
+        assert call.arguments["bin_path"] == image
+        assert call.arguments["base_address"] == flasher.APP_BASE_ADDRESS
+
+    launch(state_file, check)
 
 
 def test_details_pane_hides_below_80_columns() -> None:
@@ -885,6 +889,29 @@ def test_a_newer_state_file_is_ignored_and_left_untouched(tmp_path: Path) -> Non
         assert state_file.read_text(encoding="utf-8") == newer
 
     launch(state_file, check)
+
+
+def test_a_saved_embassy_setting_is_noticed_once_beside_a_vanished_path(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    save(state_file, settings=replace(Settings(), app_bin=str(tmp_path / "gone.bin")))
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    data["settings"]["embassy"] = True
+    state_file.write_text(json.dumps(data), encoding="utf-8")
+    vanished = "Saved path replaced with the default: application .bin"
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        assert status_text(app).startswith(f"! {state.REMOVED_EMBASSY_NOTICE}")
+        assert vanished in status_text(app)
+        await pilot.press("slash", "l")
+        await pilot.pause()
+        log = "".join(line.text for line in app.screen.query_one(RichLog).lines)  # unwrapped
+        assert state.REMOVED_EMBASSY_NOTICE in log and vanished in log
+        await pilot.press("escape")
+        await type_text(pilot, "solo odu")
+        await pilot.press("slash", "m")  # any edit saves, which drops the removed setting
+        assert state.load_state(state_file).notice is None
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
 
 
 def test_a_vanished_saved_path_falls_back_with_one_status(tmp_path: Path) -> None:

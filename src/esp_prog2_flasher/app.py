@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 STATUS_LIFETIME_S: Final[float] = 5.0
 _SPINNER_INTERVAL_S: Final[float] = 0.1
+_NOTICE_SEPARATOR: Final[str] = " · "
 _FLASH_GROUP: Final[str] = "flash"
 _PROBE_GROUP: Final[str] = "probe"
 _DETECT_TEXT: Final[dict[TargetState, tuple[StatusLevel, str]]] = {
@@ -107,7 +108,7 @@ class FlasherApp(App[None]):
         self._state_path = None if no_state else state_path or state.default_state_path()
         self._state_writable = True  # False: leave a newer-format file alone
         self._state_save_failed = False
-        self._startup_notice: tuple[StatusLevel, str] | None = None
+        self._startup_notices: list[str] = []  # each a "!" line about the saved state
         self._recents: list[RecentRun] = []
         saved_selection, saved_collapsed = self._load_saved_state(hex_path)
         self._chrome = ChromeState(version=__version__)
@@ -141,7 +142,7 @@ class FlasherApp(App[None]):
         loaded = state.load_state(self._state_path)
         self._state_writable = loaded.overwritable
         if loaded.problem is not None:
-            self._startup_notice = ("warn", loaded.problem)
+            self._startup_notices.append(loaded.problem)
         if loaded.state is None:
             return None, ()
         settings, missing = state.restore_settings(loaded.state.settings, self._defaults)
@@ -149,10 +150,11 @@ class FlasherApp(App[None]):
             settings = replace(settings, boot_hex=str(hex_path))
         self._settings = settings
         self._recents = list(loaded.state.recents)
+        if loaded.notice is not None:
+            self._startup_notices.append(loaded.notice)
         if missing:
-            self._startup_notice = (
-                "warn",
-                f"Saved path replaced with the default: {', '.join(missing)}",
+            self._startup_notices.append(
+                f"Saved path replaced with the default: {', '.join(missing)}"
             )
         return loaded.state.selected, loaded.state.collapsed
 
@@ -166,12 +168,15 @@ class FlasherApp(App[None]):
         super().exit(result, return_code, message)
 
     def on_mount(self) -> None:
-        if self._startup_notice is not None:
-            self._post_status(*self._startup_notice)
         self._write_log(
             f"Target: [b]{flasher.TARGET_TYPE}[/b] via pyOCD  •  "
             f"Probe fw: [b]{flasher.PROBE_CHIP}[/b] via esptool"
         )
+        if self._startup_notices:
+            self._post_status("warn", _NOTICE_SEPARATOR.join(self._startup_notices))
+            # The status is one line and expires; the session log keeps every notice whole.
+            for notice in self._startup_notices:
+                self._write_log(f"[yellow]{escape(notice)}[/]")
         self._detect_ra4m1(announce=False)
 
     # ----- dashboard host --------------------------------------------------------------
@@ -238,7 +243,6 @@ class FlasherApp(App[None]):
             "pick_port": self._pick_port,
             "bundle": self._pick_bundle,
             "solo_app": self._pick_solo_app,
-            "toggle_embassy": self._toggle_embassy,
             "toggle_migrate": self._toggle_migrate,
             "provision": self._provision,
             "read_config": self._read_config,
@@ -321,13 +325,6 @@ class FlasherApp(App[None]):
 
     def _pick_solo_app(self, _target: Target) -> None:
         self._run_edit(flows.solo_app_flow(self._settings), "App image set")
-
-    def _toggle_embassy(self, _target: Target) -> None:
-        self._update_settings(replace(self._settings, embassy=not self._settings.embassy))
-        loader = "Embassy" if self._settings.embassy else "C"
-        self._post_status(
-            "ok", f"App base 0x{self._settings.app_base_address:X} ({loader} bootloader)"
-        )
 
     def _toggle_migrate(self, _target: Target) -> None:
         self._update_settings(replace(self._settings, solo_migrate=not self._settings.solo_migrate))
@@ -464,7 +461,7 @@ class FlasherApp(App[None]):
             case flows.AppFlashJob():
                 name = job.bin_path.name
                 self._begin_job(target, operation, name, title, f"Flashing application {name}")
-                self.flash_app_worker(job.bin_path, job.base_address, job.embassy)
+                self.flash_app_worker(job.bin_path)
             case flows.Psoc6FlashJob():
                 name = job.hex_path.name
                 self._begin_job(target, operation, name, title, f"Flashing PSoC 6 {name}")
@@ -575,12 +572,10 @@ class FlasherApp(App[None]):
             self.call_from_thread(self._job_done, False, f"Target flash failed: {exc!r}")
 
     @work(thread=True, exclusive=True, group=_FLASH_GROUP)
-    def flash_app_worker(self, bin_path: Path, base_address: int, embassy: bool) -> None:
+    def flash_app_worker(self, bin_path: Path) -> None:
         try:
             flasher.flash_app(
                 bin_path,
-                base_address=base_address,
-                embassy=embassy,
                 frequency=self._frequency,
                 progress=lambda f: self.call_from_thread(self._set_progress, f * 100.0),
                 log=self._worker_log,
