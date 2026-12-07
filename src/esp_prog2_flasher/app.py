@@ -238,7 +238,6 @@ class FlasherApp(App[None]):
             "pick_port": self._pick_port,
             "bundle": self._pick_bundle,
             "solo_app": self._pick_solo_app,
-            "toggle_embassy": self._toggle_embassy,
             "toggle_migrate": self._toggle_migrate,
             "provision": self._provision,
             "read_config": self._read_config,
@@ -321,13 +320,6 @@ class FlasherApp(App[None]):
 
     def _pick_solo_app(self, _target: Target) -> None:
         self._run_edit(flows.solo_app_flow(self._settings), "App image set")
-
-    def _toggle_embassy(self, _target: Target) -> None:
-        self._update_settings(replace(self._settings, embassy=not self._settings.embassy))
-        loader = "Embassy" if self._settings.embassy else "C"
-        self._post_status(
-            "ok", f"App base 0x{self._settings.app_base_address:X} ({loader} bootloader)"
-        )
 
     def _toggle_migrate(self, _target: Target) -> None:
         self._update_settings(replace(self._settings, solo_migrate=not self._settings.solo_migrate))
@@ -464,7 +456,7 @@ class FlasherApp(App[None]):
             case flows.AppFlashJob():
                 name = job.bin_path.name
                 self._begin_job(target, operation, name, title, f"Flashing application {name}")
-                self.flash_app_worker(job.bin_path, job.base_address, job.embassy)
+                self.flash_app_worker(job.bin_path, job.base_address)
             case flows.Psoc6FlashJob():
                 name = job.hex_path.name
                 self._begin_job(target, operation, name, title, f"Flashing PSoC 6 {name}")
@@ -575,12 +567,11 @@ class FlasherApp(App[None]):
             self.call_from_thread(self._job_done, False, f"Target flash failed: {exc!r}")
 
     @work(thread=True, exclusive=True, group=_FLASH_GROUP)
-    def flash_app_worker(self, bin_path: Path, base_address: int, embassy: bool) -> None:
+    def flash_app_worker(self, bin_path: Path, base_address: int) -> None:
         try:
             flasher.flash_app(
                 bin_path,
                 base_address=base_address,
-                embassy=embassy,
                 frequency=self._frequency,
                 progress=lambda f: self.call_from_thread(self._set_progress, f * 100.0),
                 log=self._worker_log,

@@ -23,13 +23,15 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               no asset), ra4m1_metadata_action, the RA4M1 app flash's decision to erase, skip
               (the image covers it, at any base) or keep the bootloader's metadata block, and
               _check_metadata_sector refusing a missing region or a sector other than 2 KB,
-              check_app_range (below the bootloader's app base for the C and Embassy
-              bootloaders, past code-flash end, an empty image, a negative address, and the
+              check_app_range (below the app base, past code-flash end, an empty image, a
+              negative address, and the
               issue #39 metadata-sized image), flash_app refusing each before any probe is chosen,
+              flash_app (pyOCD faked) programming at the given base and erasing the metadata
+              block at 0x4000 but not at 0x8000,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
-              real gh download, the pyOCD paths (the metadata erase itself included).
+              real gh download, the real pyOCD paths (the metadata erase itself included).
 See also:     src/esp_prog2_flasher/flasher.py, tests/test_board_profile.py
 """
 
@@ -64,7 +66,6 @@ from esp_prog2_flasher.dfu_config import DEFAULT_MANUFACTURER, InvalidNameError
 from esp_prog2_flasher.flasher import (
     APP_BASE_ADDRESS,
     DEFAULT_BAUD_RATE,
-    EMBASSY_APP_BASE_ADDRESS,
     ESP32S3_USB_JTAG_PID,
     ESP_PROG_VID,
     ESPTOOL_PROGRESS,
@@ -1143,38 +1144,26 @@ def test_metadata_sector_check_refuses_a_wrong_flash_geometry(
 
 
 @pytest.mark.parametrize(
-    ("base_address", "image_size", "embassy"),
+    ("base_address", "image_size"),
     [
-        (0x0, 0x100, False),
-        (APP_BASE_ADDRESS - 1, 0x100, False),
-        (-0x4000, 0x100, False),
-        (APP_BASE_ADDRESS, RA4M1_CODE_FLASH_END - APP_BASE_ADDRESS + 1, False),
-        (APP_BASE_ADDRESS, 0, False),
-        (APP_BASE_ADDRESS, 0x100, True),
-        (EMBASSY_APP_BASE_ADDRESS - 1, 0x100, True),
+        (0x0, 0x100),
+        (APP_BASE_ADDRESS - 1, 0x100),
+        (-0x4000, 0x100),
+        (APP_BASE_ADDRESS, RA4M1_CODE_FLASH_END - APP_BASE_ADDRESS + 1),
+        (APP_BASE_ADDRESS, 0),
     ],
-    ids=[
-        "zero",
-        "just-below-app-base",
-        "negative",
-        "past-code-flash-end",
-        "empty-image",
-        "embassy-at-c-base",
-        "embassy-just-below-base",
-    ],
+    ids=["zero", "just-below-app-base", "negative", "past-code-flash-end", "empty-image"],
 )
 def test_check_app_range_refuses_an_image_outside_the_app_region(
-    base_address: int, image_size: int, embassy: bool
+    base_address: int, image_size: int
 ) -> None:
     with pytest.raises(AppRangeError):
-        check_app_range(base_address, image_size, embassy)
+        check_app_range(base_address, image_size)
 
 
-def test_check_app_range_names_the_bootloader_it_would_overwrite() -> None:
-    with pytest.raises(FlasherError, match="C bootloader"):
+def test_check_app_range_says_a_low_address_would_overwrite_the_bootloader() -> None:
+    with pytest.raises(FlasherError, match="below 0x4000 would overwrite the bootloader"):
         check_app_range(0x0, 0x100)
-    with pytest.raises(FlasherError, match="Embassy bootloader"):
-        check_app_range(APP_BASE_ADDRESS, 0x100, embassy=True)
 
 
 def test_check_app_range_formats_a_negative_address_without_a_minus_in_hex() -> None:
@@ -1184,44 +1173,40 @@ def test_check_app_range_formats_a_negative_address_without_a_minus_in_hex() -> 
 
 
 @pytest.mark.parametrize(
-    ("base_address", "image_size", "embassy"),
+    ("base_address", "image_size"),
     [
-        (APP_BASE_ADDRESS, 0x100, False),
-        (0x8000, 0x100, False),
-        (APP_BASE_ADDRESS, RA4M1_CODE_FLASH_END - APP_BASE_ADDRESS, False),
-        (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_SIZE, False),
-        (EMBASSY_APP_BASE_ADDRESS, 0x100, True),
+        (APP_BASE_ADDRESS, 0x100),
+        (0x8000, 0x100),
+        (APP_BASE_ADDRESS, RA4M1_CODE_FLASH_END - APP_BASE_ADDRESS),
+        (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_SIZE),
     ],
     ids=[
         "default-base",
-        "embassy-base",
+        "first-embassy-bootloader-base",
         "ends-exactly-at-code-flash-end",
         "issue-39-ff-bin",
-        "embassy-flag-at-embassy-base",
     ],
 )
 def test_check_app_range_accepts_an_image_inside_the_app_region(
-    base_address: int, image_size: int, embassy: bool
+    base_address: int, image_size: int
 ) -> None:
-    check_app_range(base_address, image_size, embassy)
+    check_app_range(base_address, image_size)
 
 
 @pytest.mark.parametrize(
-    ("base_address", "image_size", "embassy"),
+    ("base_address", "image_size"),
     [
-        (0x0, 16, False),
-        (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_SIZE + 1, False),
-        (APP_BASE_ADDRESS, 0, False),
-        (APP_BASE_ADDRESS, 16, True),
+        (0x0, 16),
+        (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_SIZE + 1),
+        (APP_BASE_ADDRESS, 0),
     ],
-    ids=["below-app-base", "oversized", "empty", "embassy-at-c-base"],
+    ids=["below-app-base", "oversized", "empty"],
 )
 def test_flash_app_refuses_a_bad_address_before_choosing_a_probe(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     base_address: int,
     image_size: int,
-    embassy: bool,
 ) -> None:
     def fail_if_called(*args: object, **kwargs: object) -> None:
         pytest.fail("flash_app reached the probe despite a bad app address")
@@ -1231,7 +1216,56 @@ def test_flash_app_refuses_a_bad_address_before_choosing_a_probe(
     image.write_bytes(bytes(image_size))
 
     with pytest.raises(AppRangeError):
-        flash_app(image, base_address=base_address, embassy=embassy)
+        flash_app(image, base_address=base_address)
+
+
+_METADATA_RANGE = (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_ADDRESS + RA4M1_METADATA_SIZE)
+
+
+@pytest.mark.parametrize(
+    ("base_address", "erases"),
+    [(APP_BASE_ADDRESS, [_METADATA_RANGE]), (0x8000, [])],
+    ids=["default-base-erases", "0x8000-keeps"],
+)
+def test_flash_app_programs_at_the_base_and_erases_the_metadata_block_only_at_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    base_address: int,
+    erases: list[tuple[int, int]],
+) -> None:
+    programmed: list[int] = []
+    erased: list[tuple[int, int]] = []
+
+    class FakeProgrammer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def program(self, _file: object, file_format: str, base_address: int) -> None:
+            programmed.append(base_address)
+
+    class FakeEraser:
+        Mode = SimpleNamespace(SECTOR="sector")
+
+        def __init__(self, *_args: object) -> None:
+            pass
+
+        def erase(self, ranges: list[tuple[int, int]]) -> None:
+            erased.extend(ranges)
+
+    session = _session_with_region(_flash_region(RA4M1_METADATA_SIZE))
+    session.open = session.close = lambda: None
+    session.target.reset_and_halt = session.target.reset = lambda: None
+    monkeypatch.setattr(flasher, "_choose_raw", lambda _id: SimpleNamespace(unique_id="fake"))
+    monkeypatch.setattr(flasher, "_open_session", lambda _probe, _frequency: session)
+    monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", FakeProgrammer)
+    monkeypatch.setattr("pyocd.flash.eraser.FlashEraser", FakeEraser)
+    image = tmp_path / "app.bin"
+    image.write_bytes(bytes(1024))
+
+    flash_app(image, base_address=base_address)
+
+    assert programmed == [base_address]
+    assert erased == erases
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in

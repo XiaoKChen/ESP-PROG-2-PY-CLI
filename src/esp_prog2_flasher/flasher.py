@@ -10,9 +10,9 @@ the board's cancfg image, optionally plus an app in ota_0. It has no Textual dep
 same logic backs both the TUI and the headless CLI.
 
 Owns:        probe VID/PID and target-type names, the serial-port classification (running
-             bridge = unambiguous, 303A:1001 = candidate only), APP_BASE_ADDRESS and
-             EMBASSY_APP_BASE_ADDRESS, the RA4M1 code-flash end (RA4M1_CODE_FLASH_END) and the
-             per-bootloader app range an image must lie in (check_app_range), the RA4M1
+             bridge = unambiguous, 303A:1001 = candidate only), APP_BASE_ADDRESS, the RA4M1
+             code-flash end (RA4M1_CODE_FLASH_END) and the app range an image must lie in
+             (check_app_range), the RA4M1
              bootloader's metadata block (RA4M1_METADATA_ADDRESS, RA4M1_METADATA_SIZE) and
              when an app flash erases it, the PSoC 6 flash and metadata address ranges,
              bundled-asset lookup (hex/, packs/, firmware/), BUNDLED_BOOTLOADER_TAG (the
@@ -142,15 +142,12 @@ _DOWNLOAD_TIMEOUT_S: Final[int] = 60
 # (hex/bootloader-uno_r4.hex, Embedded-CAN-Bootloaders release BUNDLED_BOOTLOADER_TAG): its
 # code-flash data ends at 0x3B84 (well under 0x4000) and its ID Code block lands at
 # 0x01010018, matching ID_CODE_START in that same memory_regions.ld, so it is compatible
-# with that layout.
+# with that layout. The Embassy bootloader uses the same layout: 16 KiB, app at 0x4000.
 APP_BASE_ADDRESS: Final[int] = 0x4000
-# Embassy bootloader reserves 32 KiB for itself, so its app slot starts here
-# (vs. the 16 KiB C bootloader's APP_BASE_ADDRESS == 0x4000).
-EMBASSY_APP_BASE_ADDRESS: Final[int] = 0x8000
-# The RA4M1 C bootloader keeps its image record (magic, size, CRC) and an "update in
-# progress" marker in the last 2 KB code-flash sector. A stale record or a leftover marker
-# makes it park in DFU + CAN instead of booting a freshly flashed app; an erased block
-# falls back to the stock SP-word check, so the app boots.
+# The RA4M1 bootloader (C or Embassy) keeps its image record (magic, size, CRC) and an
+# "update in progress" marker in the last 2 KB code-flash sector. A stale record or a
+# leftover marker makes it park instead of booting a freshly flashed app; an erased block
+# falls back to the SP-word check, so the app boots.
 RA4M1_METADATA_ADDRESS: Final[int] = 0x3F800
 RA4M1_METADATA_SIZE: Final[int] = 0x800
 # RA4M1 code flash is 256 KB (0x0-0x3FFFF); an app image must end by this address.
@@ -516,8 +513,8 @@ def ra4m1_metadata_action(base_address: int, image_size: int) -> Ra4m1MetadataAc
 
     ``"covered"`` when the image overlaps the block at ``RA4M1_METADATA_ADDRESS``, at any base
     address, so the image itself overwrites it and there is nothing left to erase; otherwise
-    ``"keep"`` for any address but ``APP_BASE_ADDRESS`` (e.g. the Embassy bootloader's 0x8000,
-    whose layout this tool does not own); otherwise ``"erase"``.
+    ``"keep"`` for any address but ``APP_BASE_ADDRESS`` (e.g. 0x8000 for the first, 32 KiB
+    Embassy bootloader, whose layout this tool does not own); otherwise ``"erase"``.
     """
     metadata_end = RA4M1_METADATA_ADDRESS + RA4M1_METADATA_SIZE
     if base_address < metadata_end and base_address + image_size > RA4M1_METADATA_ADDRESS:
@@ -549,23 +546,19 @@ def _check_metadata_sector(session: Session) -> None:
         )
 
 
-def check_app_range(base_address: int, image_size: int, embassy: bool = False) -> None:
+def check_app_range(base_address: int, image_size: int) -> None:
     """Raise AppRangeError unless a non-empty image lies in the bootloader's app region.
 
-    The region runs from the bootloader's app base (``APP_BASE_ADDRESS``, or
-    ``EMBASSY_APP_BASE_ADDRESS`` with ``embassy``) to ``RA4M1_CODE_FLASH_END``.
+    The region runs from ``APP_BASE_ADDRESS`` to ``RA4M1_CODE_FLASH_END``.
     """
     if image_size <= 0:
         raise AppRangeError("Refusing to flash an empty application image (0 bytes).")
     if base_address < 0:
         raise AppRangeError(f"Refusing negative app address {base_address}.")
-    lowest, bootloader = (
-        (EMBASSY_APP_BASE_ADDRESS, "Embassy") if embassy else (APP_BASE_ADDRESS, "C")
-    )
-    if base_address < lowest:
+    if base_address < APP_BASE_ADDRESS:
         raise AppRangeError(
-            f"Refusing app address 0x{base_address:X}: below 0x{lowest:X} would overwrite "
-            f"the {bootloader} bootloader."
+            f"Refusing app address 0x{base_address:X}: below 0x{APP_BASE_ADDRESS:X} would "
+            "overwrite the bootloader."
         )
     end = base_address + image_size
     if end > RA4M1_CODE_FLASH_END:
@@ -582,7 +575,6 @@ def flash_app(
     base_address: int = APP_BASE_ADDRESS,
     progress: ProgressCallback | None = None,
     log: LogCallback | None = None,
-    embassy: bool = False,
 ) -> None:
     """Program an application ``.bin`` at ``base_address`` and reset. Raises on failure.
 
@@ -605,10 +597,7 @@ def flash_app(
     erase app bytes along with it.
 
     Raises AppRangeError before any hardware is touched unless the image is non-empty and lies
-    between the bootloader's app base and ``RA4M1_CODE_FLASH_END`` (see ``check_app_range``).
-    ``embassy`` selects the Embassy bootloader, whose app base is ``EMBASSY_APP_BASE_ADDRESS``;
-    the range check then makes ``APP_BASE_ADDRESS`` unreachable, so the metadata block at
-    ``RA4M1_METADATA_ADDRESS`` is never erased (only overwritten if the image covers it).
+    between ``APP_BASE_ADDRESS`` and ``RA4M1_CODE_FLASH_END`` (see ``check_app_range``).
     The image is read once: the bytes range-checked are the bytes programmed.
     """
     from pyocd.flash.eraser import FlashEraser
@@ -623,16 +612,8 @@ def flash_app(
         raise FileNotFoundError(f"Application file not found: {bin_path}")
     data = bin_path.read_bytes()
     image_size = len(data)
-    # Stopgap until the bootloader is detected from the target (issue #43): an Embassy
-    # user who forgets embassy=True sees which bootloader is being protected.
-    if embassy:
-        _log(f"Protecting the Embassy bootloader below 0x{EMBASSY_APP_BASE_ADDRESS:X}.")
-    else:
-        _log(
-            f"Protecting the C bootloader below 0x{APP_BASE_ADDRESS:X} "
-            "(pass --embassy for an Embassy board)."
-        )
-    check_app_range(base_address, image_size, embassy)
+    _log(f"Keeping the bootloader below 0x{APP_BASE_ADDRESS:X}.")
+    check_app_range(base_address, image_size)
 
     probe = _choose_raw(unique_id)
     if probe is None:

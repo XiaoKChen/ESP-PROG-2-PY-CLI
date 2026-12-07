@@ -5,7 +5,9 @@ Every test works under tmp_path; nothing reads or writes the real user config di
 Covers:       default_state_path per platform; save/load round trip of settings, recent files,
               Recent runs, selection and folded groups; a missing file; corrupt, foreign and
               future-version files being ignored with a reason and left alone; fields of the
-              wrong type keeping their defaults; custom-only CAN IDs; atomic writes leaving no
+              wrong type keeping their defaults; a file from a release that still had the
+              removed embassy setting loading at the default app base; custom-only CAN IDs;
+              atomic writes leaving no
               temp file; forget_state; restore_settings falling back for vanished paths,
               replacing a PyInstaller temp image silently and the legacy bundled bootloader with a
               report, and keeping an explicit image;
@@ -23,8 +25,15 @@ from pathlib import Path
 
 import pytest
 
+from esp_prog2_flasher import flasher
 from esp_prog2_flasher.tui import state
-from esp_prog2_flasher.tui.flows import CUSTOM_DEVICE, Settings, remember_picked_files
+from esp_prog2_flasher.tui.flows import (
+    CUSTOM_DEVICE,
+    AppFlashJob,
+    Settings,
+    app_flash_flow,
+    remember_picked_files,
+)
 from esp_prog2_flasher.tui.targets import (
     MAX_RECENT_FILES,
     MAX_RECENTS,
@@ -75,8 +84,8 @@ def test_round_trip_keeps_everything(path: Path, tmp_path: Path) -> None:
         boot_custom_name="My Board",
         boot_cmd_id="0x700",
         boot_reply_id="0x701",
-        embassy=True,
         solo_port="COM9",
+        solo_migrate=True,
         solo_tag="v9",
         recent_hex=("a.hex", "b.hex"),
         recent_bin=("c.bin",),
@@ -142,7 +151,13 @@ def test_wrong_typed_or_unknown_fields_keep_their_defaults(path: Path) -> None:
     path.parent.mkdir(parents=True)
     data = {
         "version": 1,
-        "settings": {"embassy": "yes", "solo_port": 7, "solo_tag": "v2", "boot_device": "Nope"},
+        "settings": {
+            "solo_migrate": "yes",
+            "solo_port": 7,
+            "solo_tag": "v2",
+            "boot_device": "Nope",
+            "no_such_setting": True,
+        },
         "recents": [
             "junk",
             {"target": "psoc6:", "operation": "flash"},
@@ -166,6 +181,23 @@ def test_wrong_typed_or_unknown_fields_keep_their_defaults(path: Path) -> None:
     assert loaded.settings == replace(defaults, solo_tag="v2")
     assert [r.target for r in loaded.recents] == [PSOC6_TARGET]
     assert loaded.selected is None and loaded.collapsed == ("solo",)
+
+
+@pytest.mark.parametrize("embassy", [True, False])
+def test_a_file_with_the_removed_embassy_setting_loads_at_the_default_app_base(
+    path: Path, embassy: bool
+) -> None:
+    path.parent.mkdir(parents=True)
+    data = {"version": 1, "settings": {"app_bin": "app.bin", "embassy": embassy, "solo_tag": "v2"}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    result = state.load_state(path)
+    assert result.problem is None and result.overwritable
+    assert result.state is not None
+    assert result.state.settings == replace(Settings(), app_bin="app.bin", solo_tag="v2")
+    _settings, job = app_flash_flow(result.state.settings).resolve({})
+    assert job == AppFlashJob(Path("app.bin"), flasher.APP_BASE_ADDRESS)
+    state.save_state(path, result.state)
+    assert "embassy" not in json.loads(path.read_text(encoding="utf-8"))["settings"]
 
 
 def test_recents_beyond_the_limit_are_dropped(path: Path) -> None:

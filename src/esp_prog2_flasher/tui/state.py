@@ -234,7 +234,10 @@ def _state_from_json(data: dict[str, Any]) -> SavedState:
 
 
 def _settings_from_json(data: dict[str, Any]) -> Settings:
-    """Settings from the saved fields; a field of the wrong type keeps its default."""
+    """Settings from the saved fields; a field of the wrong type keeps its default.
+
+    A saved key that is not a Settings field (a setting a later version removed) is ignored.
+    """
     defaults = Settings()
     saved = data.get("settings")
     values: dict[str, Any] = {}

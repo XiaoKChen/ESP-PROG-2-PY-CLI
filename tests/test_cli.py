@@ -2,9 +2,10 @@
 
 Covers:       --version printing the package version and exiting 0; --provision-node keeping a
               SOLO preset's board profile in the cancfg image, and writing the v2 block alone
-              for any other product; --flash-app resolving --app-address to 0x4000, or to 0x8000
-              with --embassy, and passing --embassy through to flash_app; a refused app range
-              exiting 2 with one line on stderr and no traceback; --embassy or --app-address without
+              for any other product; --flash-app resolving --app-address to 0x4000 unless one
+              is given (0x8000 for the first Embassy bootloader included); the removed --embassy
+              flag being an unknown argument (exit 2, no flash); a refused app range
+              exiting 2 with one line on stderr and no traceback; --app-address without
               --flash-app exiting 2 before any flash or detect; every --flash-solo board key
               (odu, idu, interaction) flashing its SOLO preset with --bundle, --app and
               --migrate-stock passed through, and an unknown board exiting 2.
@@ -92,21 +93,19 @@ def test_read_node_config_says_when_there_is_no_board_profile(
 
 
 @pytest.mark.parametrize(
-    ("argv", "base_address", "embassy"),
+    ("argv", "base_address"),
     [
-        ([], flasher.APP_BASE_ADDRESS, False),
-        (["--embassy"], flasher.EMBASSY_APP_BASE_ADDRESS, True),
-        (["--app-address", "0x9000"], 0x9000, False),
-        (["--embassy", "--app-address", "0x9000"], 0x9000, True),
+        ([], flasher.APP_BASE_ADDRESS),
+        (["--app-address", "0x9000"], 0x9000),
+        (["--app-address", "0x8000"], 0x8000),
     ],
-    ids=["default", "embassy", "explicit", "embassy-explicit"],
+    ids=["default", "explicit", "first-embassy-bootloader"],
 )
-def test_flash_app_resolves_the_app_address_and_passes_embassy_through(
+def test_flash_app_resolves_the_app_address(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     argv: list[str],
     base_address: int,
-    embassy: bool,
 ) -> None:
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(flasher, "flash_app", lambda *_a, **kw: calls.append(kw))
@@ -115,33 +114,37 @@ def test_flash_app_resolves_the_app_address_and_passes_embassy_through(
     cli.main()
     assert len(calls) == 1
     assert calls[0]["base_address"] == base_address
-    assert calls[0]["embassy"] is embassy
 
 
-@pytest.mark.parametrize(
-    ("argv", "flag"),
-    [
-        (["--flash", "--embassy"], "--embassy"),
-        (["--detect", "--app-address", "0x8000"], "--app-address"),
-    ],
-    ids=["flash-embassy", "detect-app-address"],
-)
-def test_app_flash_flags_without_flash_app_exit_2_before_touching_hardware(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    argv: list[str],
-    flag: str,
+def test_the_removed_embassy_flag_is_an_unknown_argument_and_flashes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(*_a: object, **_k: object) -> None:
+        raise AssertionError("hardware call reached")
+
+    monkeypatch.setattr(flasher, "flash_app", fail)
+    image = tmp_path / "app.bin"
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", "--flash-app", str(image), "--embassy"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --embassy" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["--flash", "--detect"])
+def test_app_address_without_flash_app_exits_2_before_touching_hardware(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
     def fail(*_a: object, **_k: object) -> None:
         raise AssertionError("hardware call reached")
 
     monkeypatch.setattr(flasher, "flash", fail)
     monkeypatch.setattr(flasher, "detect", fail)
-    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", mode, "--app-address", "0x8000"])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
-    assert capsys.readouterr().err == f"{flag} only applies with --flash-app.\n"
+    assert capsys.readouterr().err == "--app-address only applies with --flash-app.\n"
 
 
 def test_flash_app_refusal_exits_2_with_one_line_and_no_traceback(

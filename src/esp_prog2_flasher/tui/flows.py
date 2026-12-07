@@ -89,7 +89,6 @@ class Settings:
     boot_reply_id: str = ""
     boot_manufacturer: str = DEFAULT_MANUFACTURER
     app_bin: str = ""
-    embassy: bool = False
     psoc6_hex: str = ""
     solo_port: str = ""
     solo_tag: str = flasher.DEFAULT_SOLO_BUNDLE_TAG
@@ -101,10 +100,6 @@ class Settings:
     recent_hex: tuple[str, ...] = ()
     recent_bin: tuple[str, ...] = ()
     recent_bundle: tuple[str, ...] = ()
-
-    @property
-    def app_base_address(self) -> int:
-        return flasher.EMBASSY_APP_BASE_ADDRESS if self.embassy else flasher.APP_BASE_ADDRESS
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +115,6 @@ class BootFlashJob:
 class AppFlashJob:
     bin_path: Path
     base_address: int
-    embassy: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,9 +495,6 @@ def boot_flash_flow(settings: Settings) -> JobFlow:
 
 
 def app_flash_flow(settings: Settings) -> JobFlow:
-    c_base = f"0x{flasher.APP_BASE_ADDRESS:X}"
-    embassy_base = f"0x{flasher.EMBASSY_APP_BASE_ADDRESS:X}"
-
     def steps(_answers: Answers) -> list[Step]:
         image = _image_step(
             "image",
@@ -513,19 +504,11 @@ def app_flash_flow(settings: Settings) -> JobFlow:
             "Select application .bin",
             settings.recent_bin,
         )
-        bases = (
-            Choice(c_base, c_base, "C bootloader (16 KiB)"),
-            Choice(embassy_base, embassy_base, "Embassy bootloader (32 KiB)"),
-        )
-        default = embassy_base if settings.embassy else c_base
-        return [image, ChoiceStep("base", "Application base address", bases, default)]
+        return [image]
 
     def resolve(answers: Answers) -> tuple[Settings, Job]:
-        embassy = answers.get("base") == embassy_base if "base" in answers else settings.embassy
-        updated = replace(settings, app_bin=answers.get("image", settings.app_bin), embassy=embassy)
-        return updated, AppFlashJob(
-            Path(updated.app_bin), updated.app_base_address, updated.embassy
-        )
+        updated = replace(settings, app_bin=answers.get("image", settings.app_bin))
+        return updated, AppFlashJob(Path(updated.app_bin), flasher.APP_BASE_ADDRESS)
 
     subtitle = f"RA4M1 ({flasher.TARGET_TYPE}) over SWD, above the bootloader"
     return _job_flow("Flash the RA4M1 application", subtitle, steps, resolve)
@@ -783,7 +766,7 @@ def summary(job: Job) -> Confirm:
                 ("Image", str(job.bin_path)),
             ]
             try:
-                flasher.check_app_range(base, size, job.embassy)
+                flasher.check_app_range(base, size)
             except flasher.AppRangeError as exc:
                 rows.append(("Refused", str(exc)))
                 return Confirm("Flash the RA4M1 application", tuple(rows), "Flash", False)
@@ -922,11 +905,10 @@ def target_fields(target: Target, settings: Settings, probe_firmware: Path | Non
             ]
         return fields
     if target.kind == "app":
-        loader = "Embassy" if settings.embassy else "C"
         return [
             ("Chip", f"RA4M1 ({flasher.TARGET_TYPE}) · SWD"),
             ("Image", settings.app_bin or _MISSING_IMAGE),
-            ("Address", f"0x{settings.app_base_address:X} ({loader} bootloader)"),
+            ("Address", f"0x{flasher.APP_BASE_ADDRESS:X}"),
         ]
     if target.kind == "psoc6":
         return [
