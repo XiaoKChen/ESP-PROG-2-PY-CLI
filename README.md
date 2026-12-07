@@ -129,7 +129,7 @@ the current screen and selection. The next key runs one and closes the popup;
 | `e` | edit config: USB device (known, or *Custom…* with its CAN IDs) and manufacturer; on a SOLO row, the manufacturer | RA4M1 bootloader, SOLO |
 | `p` | pick the board's own port | SOLO |
 | `b` | bundle source: a release tag (fetched with `gh`) or an unzipped bundle folder | SOLO |
-| `a` | optional app `.bin` for `ota_0` (SOLO); toggle the Embassy `0x8000` app address (RA4M1 app) | SOLO, RA4M1 app |
+| `a` | optional app `.bin` for `ota_0` | SOLO |
 | `m` | toggle migrate-from-stock (erase `0x10000`–`0x1FFFF` first; always on for the Interaction) | SOLO |
 | `n` | provision the preset's cancfg, like `--provision-node` | SOLO |
 | `r` | read the board's config, like `--read-node-config` | SOLO |
@@ -145,7 +145,7 @@ The TUI remembers its choices between launches in one JSON file per user:
 `~/.config/esp-prog2-flasher/state.json`).
 
 - **What:** the bootloader, application, PSoC 6 and SOLO settings (images, device
-  and names, custom CAN IDs, Embassy, SOLO port, bundle, app, migrate flag), the
+  and names, custom CAN IDs, SOLO port, bundle, app, migrate flag), the
   last 10 Recent runs, the selected row, folded groups and, per picker kind
   (`.hex`, app `.bin`, bundle folder), the last 5 files picked, listed under
   `── Recent ──` at the top of the file browser. Nothing sensitive is stored.
@@ -155,7 +155,8 @@ The TUI remembers its choices between launches in one JSON file per user:
   default (the bundled image, or empty) with one `!` status line; so does a saved
   `dfu_minima.hex`, the bootloader bundled before `bootloader-uno_r4.hex`. The
   bundled images themselves are not saved as paths, so they always follow the
-  current build. A corrupt file
+  current build. A saved setting this version no longer has (the old Embassy
+  toggle) is ignored. A corrupt file
   is ignored with a `!` line and replaced on the next save. A file from a newer
   version, or in an unknown format, is ignored and never overwritten; `/ c`
   deletes it.
@@ -173,7 +174,7 @@ browser.
 | Target | The wizard asks |
 |---|---|
 | RA4M1 bootloader | the `.hex` (bundled `bootloader-uno_r4.hex` by default); the USB device: *Keep bootloader default* (no config block), a known device (its CAN IDs are fixed from the board table) or *Custom…* (a name and an optional CAN ID pair, both or neither); the USB manufacturer |
-| RA4M1 application | the `.bin`; the base address, `0x4000` (C bootloader) or `0x8000` (Embassy bootloader) |
+| RA4M1 application | the `.bin`; it is written at `0x4000` |
 | PSoC 6 | the `.hex` (the bundled full image by default); see [below](#psoc-6-idu-radar) |
 | SOLO board | the board's own port, picked from the detected ports (the ESP-Prog-2 bridge is marked as not a SOLO board) or typed; the bundle source. The app, migrate flag and manufacturer come from `/ a`, `/ m` and `/ e` |
 | ESP-Prog-2 | nothing: the bundled `esp-prog2.bin` goes to the ESP-Prog-2's serial port |
@@ -186,7 +187,7 @@ The RA4M1 rows need a Detect that found the RA4M1; one runs at start-up and
 **Every flash, erase or provision asks first.** The wizard ends on a summary:
 the chip or board, the image(s), the address range or layout, for an RA4M1
 application what happens to the bootloader's metadata block at `0x3F800`
-(erased, overwritten by the image or left as is) and, for config writes, the
+(erased, or overwritten by the image) and, for config writes, the
 manufacturer, product and CAN IDs. **`y`** starts the write,
 **`n`** or **`esc`** cancels. An application image outside the bootloader's app
 range (or empty) shows a **Refused** row instead, and `y` does nothing: only
@@ -243,8 +244,7 @@ uv run esp-prog2-flasher --flash --product "IDU Controller" --manufacturer "Acme
 uv run esp-prog2-flasher --flash --product "My Custom Board" --boot-cmd-id 0x700 --boot-reply-id 0x701
 
 uv run esp-prog2-flasher --flash-app path/to/firmware.bin        # flash an app .bin to the RA4M1 app region (0x4000), erase the metadata block at 0x3F800
-uv run esp-prog2-flasher --flash-app path/to/firmware.bin --embassy   # Embassy bootloader: app at 0x8000, nothing below 0x8000 is written, 0x3F800 is never erased
-uv run esp-prog2-flasher --flash-app path/to/firmware.bin --app-address 0x9000   # override the base address; skips the 0x3F800 erase (the image may still cover it); the address must be at least the bootloader's app base (0x4000, or 0x8000 with --embassy) and the image must end by 0x40000, or nothing is flashed
+uv run esp-prog2-flasher --flash-app path/to/firmware.bin --app-address 0x9000   # override the base address; skips the 0x3F800 erase (the image may still cover it); the address must be at least 0x4000 and the image must end by 0x40000, or nothing is flashed
 
 uv run esp-prog2-flasher --detect --psoc6   # detect a PSoC 6 target (IDU Radar) instead of the RA4M1
 uv run esp-prog2-flasher --flash-psoc6      # flash the PSoC 6 with the bundled hex (bootloader + App1)
@@ -533,21 +533,22 @@ first runs.
    (DFU names + boot CAN ID pair) to the target's data flash (`0x40101C00`)
    before the reset.
 4. **Flash application** — programs an app `.bin` at the application base address
-   (`0x4000` by default, `0x8000` with `--embassy`, overridable) via pyOCD's `FileProgrammer`, then resets.
+   (`0x4000` by default, overridable with `--app-address`) via pyOCD's `FileProgrammer`, then resets.
    A `.bin` carries no load address, so the base address is supplied explicitly;
    only the pages the image touches are sector-erased, so the bootloader region
-   below it is left intact. At the default `0x4000` it then erases the C
+   below it is left intact. At the default `0x4000` it then erases the
    bootloader's metadata block (`0x3F800`–`0x3FFFF`: image record and update
-   marker), since a stale one makes the bootloader park in DFU instead of booting
+   marker), since a stale one makes the bootloader park instead of booting
    the new app; the erase is skipped, with a warning, when the image itself reaches
-   `0x3F800`. Any other base address (e.g. Embassy's `0x8000`) skips that erase,
+   `0x3F800`. Any other base address skips that erase,
    though an image there may still cover the block itself. The erase is refused
    unless pyOCD's memory map puts the block in exactly one 2 KB flash sector.
-   The image must start at or above the bootloader's app base (`0x4000`, or
-   `0x8000` with `--embassy`) and end by `0x40000`; anything else, or an empty
-   image, is refused before the probe is opened.
-   Every run prints which bootloader it is protecting (the C one unless `--embassy`
-   is given); `--embassy` and `--app-address` are errors (exit 2) without `--flash-app`.
+   The image must start at or above `0x4000` and end by `0x40000`; anything else,
+   or an empty image, is refused before the probe is opened.
+   `--app-address` is an error (exit 2) without `--flash-app`.
+   The C bootloader and the current Embassy bootloader both use this layout
+   (16 KB bootloader, app at `0x4000`). A board still running the first, 32 KB
+   Embassy bootloader needs `--app-address 0x8000`, which skips the metadata erase.
 5. **Flash PSoC 6** — loads the `.hex`, keeps only the segments inside PSoC 6
    main flash (see [Safety](#psoc-6-idu-radar)), programs them against pyOCD's
    built-in `cy8c6xx5` target via `FlashLoader`, then resets.
