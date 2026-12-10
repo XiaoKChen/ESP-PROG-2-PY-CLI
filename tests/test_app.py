@@ -10,7 +10,12 @@ Covers:       mounting at 80x24 and 120x40 with every panel and every target's d
               one, and "no shortcut"; the Interaction's details showing "migrate on"; the
               SOLO flash wizard (n/esc cancel, y flashes like
               cli.py's --flash-solo), provision and read config like --provision-node and
-              --read-node-config; the RA4M1 bootloader wizard with a known and a custom device;
+              --read-node-config; the SOLO unit serial (asked blank as the last step of the
+              flash and provision wizards with the ESP32 example, on their confirm
+              summaries, in the log and in the flasher.flash_solo / provision_node call,
+              never in Settings or the state file and never prefilled on the next run; a
+              config read naming the board's serial in the log only, its saved result just
+              saying where); the RA4M1 bootloader wizard with a known and a custom device;
               its unit serial (asked after the manufacturer only with a device, validated,
               blank = none with the confirm row saying the board's is kept, on the confirm
               summary with an off-scheme note, in the log and in the flasher.flash call, never
@@ -430,7 +435,17 @@ def test_popup_unknown_key_closes_it_with_no_shortcut() -> None:
     run_app(check)
 
 
-async def walk_solo_wizard_to_confirm(app: FlasherApp, pilot: Pilot[None]) -> None:
+async def answer_blank_serial_step(app: FlasherApp, pilot: Pilot[None], serial: str) -> None:
+    step = wizard(app).step
+    assert isinstance(step, TextStep) and step.key == "serial"
+    assert wizard(app).text_input.value == ""  # a serial is never prefilled
+    await type_text(pilot, serial)
+    await pilot.press("enter")
+
+
+async def walk_solo_wizard_to_confirm(
+    app: FlasherApp, pilot: Pilot[None], serial: str = ""
+) -> None:
     await type_text(pilot, "solo odu")
     await pilot.press("enter")
     step = wizard(app).step
@@ -442,6 +457,7 @@ async def walk_solo_wizard_to_confirm(app: FlasherApp, pilot: Pilot[None]) -> No
     await pilot.press("enter")
     assert wizard(app).step is not None and wizard(app).step.key == "bundle"
     await pilot.press("enter")
+    await answer_blank_serial_step(app, pilot, serial)
     assert wizard(app).confirm is not None
 
 
@@ -454,6 +470,7 @@ def test_solo_wizard_cancel_never_flashes(monkeypatch: pytest.MonkeyPatch, cance
         rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
         assert rows["Port"] == SOLO_PORT
         assert rows["Product"] == "SOLO ODU Controller"
+        assert rows["Serial"] == "none (a serial already on the board is kept)"
         await pilot.press(cancel_key)
         await settle(app, pilot)
         assert isinstance(app.screen, DashboardScreen)
@@ -487,6 +504,7 @@ def test_solo_wizard_yes_flashes_like_the_cli(monkeypatch: pytest.MonkeyPatch) -
         assert kwargs["app"] is None
         assert kwargs["migrate_stock"] is False
         assert kwargs["manufacturer"] == DEFAULT_MANUFACTURER
+        assert kwargs["serial"] is None
         assert app.settings.solo_port == SOLO_PORT
 
     run_app(check)
@@ -501,7 +519,10 @@ def test_solo_provision_writes_the_preset_like_the_cli(monkeypatch: pytest.Monke
         await pilot.press("slash", "n")
         await type_text(pilot, SOLO_PORT.lower())
         await pilot.press("enter")
-        assert dict(wizard(app).confirm.rows)["Product"] == profile.product  # type: ignore[union-attr]
+        await answer_blank_serial_step(app, pilot, "")
+        rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
+        assert rows["Product"] == profile.product
+        assert rows["Serial"] == "none (a serial already on the board is kept)"
         await pilot.press("y")
         await settle(app, pilot)
         assert len(calls) == 1
@@ -510,8 +531,112 @@ def test_solo_provision_writes_the_preset_like_the_cli(monkeypatch: pytest.Monke
         assert isinstance(kwargs, dict)
         assert (kwargs["boot_cmd_id"], kwargs["boot_reply_id"]) == profile.boot_ids
         assert kwargs["profile"] is profile
+        assert kwargs["serial"] is None
 
     run_app(check)
+
+
+SOLO_SERIAL = "S3-001-IDU"
+
+
+async def session_log(app: FlasherApp, pilot: Pilot[None]) -> str:
+    await pilot.press("slash", "l")
+    await pilot.pause()
+    return "".join(line.text for line in app.screen.query_one(RichLog).lines)
+
+
+def test_solo_wizards_write_the_typed_serial_and_never_keep_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    flashes = record_calls(monkeypatch, "flash_solo")
+    provisions = record_calls(monkeypatch, "provision_node")
+    monkeypatch.setattr(flasher, "fetch_solo_bundle", lambda *_a, **_k: Path("fetched-bundle"))
+    state_file = tmp_path / "state.json"
+    provision_serial = "S3-002-IDU"
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await walk_solo_wizard_to_confirm(app, pilot, SOLO_SERIAL)
+        assert dict(wizard(app).confirm.rows)["Serial"] == SOLO_SERIAL  # type: ignore[union-attr]
+        await pilot.press("y")
+        await settle(app, pilot)
+        # Provision the same row: the port is remembered, the serial step is blank again.
+        await pilot.press("slash", "n", "enter")
+        await answer_blank_serial_step(app, pilot, provision_serial)
+        assert dict(wizard(app).confirm.rows)["Serial"] == provision_serial  # type: ignore[union-attr]
+        await pilot.press("y")
+        await settle(app, pilot)
+
+        flash_kwargs, provision_kwargs = flashes[0][-1], provisions[0][-1]
+        assert isinstance(flash_kwargs, dict) and isinstance(provision_kwargs, dict)
+        assert (flash_kwargs["serial"], provision_kwargs["serial"]) == (
+            SOLO_SERIAL,
+            provision_serial,
+        )
+        # The port is remembered; neither serial is in a setting or in the state file.
+        assert app.settings.solo_port == SOLO_PORT
+        assert [recent.ok for recent in app.recents] == [True, True]
+        saved = state_file.read_text(encoding="utf-8")
+        for serial in (SOLO_SERIAL, provision_serial):
+            assert serial not in repr(app.settings)
+            assert serial not in saved
+        log = await session_log(app, pilot)
+        assert f"Unit serial: {SOLO_SERIAL}" in log
+        assert f"Unit serial: {provision_serial}" in log
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+def test_solo_read_config_names_the_unit_serial_in_the_log_and_never_saves_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    node = flasher.NodeConfig(None, None, SOLO_SERIAL)
+    monkeypatch.setattr(flasher, "read_node_config", lambda *_a, **_k: node)
+    state_file = tmp_path / "state.json"
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await type_text(pilot, "solo odu")
+        await pilot.press("slash", "r")
+        await type_text(pilot, SOLO_PORT.lower())
+        await pilot.press("enter")
+        await settle(app, pilot)
+        # The result is saved with the Recent run, so it only says where the serial is.
+        assert app.recents[0].message.endswith("; unit serial: in the log (/ l)")
+        saved = state_file.read_text(encoding="utf-8")
+        assert "unit serial: in the log" in saved
+        assert SOLO_SERIAL not in saved
+        assert f"Unit serial: {SOLO_SERIAL}" in await session_log(app, pilot)
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+def test_solo_flows_ask_for_the_serial_last_and_carry_it_on_the_job_only() -> None:
+    product = "SOLO IDU Controller"
+    flash = flows.solo_flash_flow(Settings(), product, PORTS)
+    provision = flows.solo_provision_flow(Settings(), product, PORTS)
+    read = flows.solo_read_flow(Settings(), product, PORTS)
+    assert [step.key for step in flash.spec.steps({})] == ["port", "bundle", "serial"]
+    assert [step.key for step in provision.spec.steps({})] == ["port", "serial"]
+    assert [step.key for step in read.spec.steps({})] == ["port"]
+
+    for flow, job_type in ((flash, flows.SoloFlashJob), (provision, flows.SoloProvisionJob)):
+        step = flow.spec.steps({})[-1]
+        assert isinstance(step, TextStep) and step.default == ""
+        assert step.placeholder == "blank = none (the board's is kept), e.g. S3-001-IDU"
+        assert step.validate is not None
+        assert step.validate("", {}) is None
+        assert step.validate("S3,001", {}) == (
+            "Invalid serial: serial must not contain a comma: the bootloader shows it as the "
+            "USB serial number, and Windows ignores a USB serial number that has one"
+        )
+
+        settings, job = flow.resolve({"port": SOLO_PORT, "serial": "rig 7"})
+        assert isinstance(job, job_type) and job.serial == "rig 7"
+        assert "rig 7" not in repr(settings)
+        serial_row = dict(flows.summary(job).rows)["Serial"]
+        assert serial_row == "rig 7  (not the standard form, like S3-001-IDU)"
+
+        _settings, blank = flow.resolve({"port": SOLO_PORT, "serial": ""})
+        assert isinstance(blank, job_type) and blank.serial is None
 
 
 @pytest.mark.parametrize(
@@ -542,6 +667,7 @@ def test_solo_read_config_runs_without_a_confirm(
         assert isinstance(app.screen, DashboardScreen)
         assert expected in status_text(app)
         assert app.recents[0].operation == "read"
+        assert app.recents[0].message.endswith("; unit serial: none")
 
     run_app(check)
 

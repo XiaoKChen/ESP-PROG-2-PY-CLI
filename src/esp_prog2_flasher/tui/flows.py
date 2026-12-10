@@ -1,11 +1,11 @@
 """What each target's wizard asks, what its answers change, and the job they start.
 
 Every write starts as a flow: the steps worth asking (image, device and CAN IDs, port,
-bundle source, ...) prefilled from the session's Settings, plus the RA4M1 unit serial, which
-is asked blank on every bootloader flash, then the confirm summary that
-lists the chip or board, image(s), address or layout and config — the same rows the old
-confirm dialog showed. Resolving a flow's answers yields the updated Settings and a typed
-job request; FlasherApp runs the job with the same flasher calls cli.py makes.
+bundle source, ...) prefilled from the session's Settings, plus the unit serial, which is
+asked blank on every RA4M1 bootloader flash, SOLO flash and SOLO provision, then the confirm
+summary that lists the chip or board, image(s), address or layout and config — the same rows
+the old confirm dialog showed. Resolving a flow's answers yields the updated Settings and a
+typed job request; FlasherApp runs the job with the same flasher calls cli.py makes.
 
 Owns:        Settings (the per-session choices: images, device and names, CAN IDs, SOLO port,
              bundle, app, migrate flag, recent files per picker kind), the job request types, the
@@ -16,8 +16,9 @@ Not here:    running jobs and every flasher call (../app.py); the wizard and bro
 Invariants:  a KNOWN device or SOLO preset always carries its fixed CAN ID pair from
              dfu_config.DEVICE_CAN_IDS; a custom pair is both-or-neither and 11-bit. Resolving
              is pure: Settings change only through the returned copy. A unit serial is
-             unique per board, so it rides on BootFlashJob only: it is never a Settings field
-             (so never prefilled or saved) and the config-block edit flow never asks for it.
+             unique per board, so it rides on the job that writes it only (BootFlashJob,
+             SoloFlashJob, SoloProvisionJob): it is never a Settings field (so never
+             prefilled or saved) and the config edit flows never ask for it.
 Errors:      bad typed input is a validation message on the field, never an exception; an RA4M1
              app image outside its bootloader's range is a Refused row on a non-actionable confirm.
 Depends on:  flasher.py constants, SerialPortInfo and pure range/metadata checks (no hardware
@@ -53,6 +54,7 @@ from ..dfu_config import (
     DEFAULT_MANUFACTURER,
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
+    ESP32_SERIAL_SCHEME_EXAMPLE,
     MAX_CAN_ID,
     SERIAL_SCHEME_EXAMPLE,
     InvalidNameError,
@@ -138,6 +140,7 @@ class SoloFlashJob:
     app: Path | None
     migrate_stock: bool
     manufacturer: str
+    serial: str | None = None  # this board's serial; an answer of the flash, never a Setting
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +148,7 @@ class SoloProvisionJob:
     profile: BoardProfile
     port: str
     manufacturer: str
+    serial: str | None = None  # as on SoloFlashJob
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,18 +330,20 @@ def _device_steps(settings: Settings, answers: Answers) -> list[Step]:
     return steps
 
 
+def _serial_step(example: str = SERIAL_SCHEME_EXAMPLE) -> TextStep:
+    # No default: a serial is unique per board, so the last flash's must never be offered.
+    return TextStep(
+        "serial",
+        "Unit serial",
+        placeholder=f"blank = none (the board's is kept), e.g. {example}",
+        validate=_serial_or_blank,
+    )
+
+
 def _serial_steps(answers: Answers) -> list[Step]:
     if answers.get("device") in (None, KEEP_DEFAULT_DEVICE):
         return []
-    # No default: a serial is unique per board, so the last flash's must never be offered.
-    return [
-        TextStep(
-            "serial",
-            "Unit serial",
-            placeholder=f"blank = none (the board's is kept), e.g. {SERIAL_SCHEME_EXAMPLE}",
-            validate=_serial_or_blank,
-        )
-    ]
+    return [_serial_step()]
 
 
 def _port_steps(
@@ -485,8 +491,11 @@ def boot_job(settings: Settings) -> BootFlashJob:
     return BootFlashJob(Path(settings.boot_hex), manufacturer, product, boot_cmd_id, boot_reply_id)
 
 
-def solo_flash_job(settings: Settings, product: str) -> SoloFlashJob:
-    """The SOLO bundle flash the settings describe, resolved like cli.py's --flash-solo."""
+def solo_flash_job(settings: Settings, product: str, serial: str | None = None) -> SoloFlashJob:
+    """The SOLO bundle flash the settings describe, resolved like cli.py's --flash-solo.
+
+    ``serial`` is the wizard's answer for this board; blank means none.
+    """
     return SoloFlashJob(
         SOLO_PROFILES[product],
         settings.solo_port,
@@ -495,6 +504,7 @@ def solo_flash_job(settings: Settings, product: str) -> SoloFlashJob:
         Path(settings.solo_app) if settings.solo_app else None,
         settings.solo_migrate,
         settings.solo_manufacturer,
+        serial or None,
     )
 
 
@@ -574,11 +584,15 @@ def solo_flash_flow(
     settings: Settings, product: str, ports: Sequence[flasher.SerialPortInfo]
 ) -> JobFlow:
     def steps(answers: Answers) -> list[Step]:
-        return [*_port_steps(settings, ports, answers), *_bundle_steps(settings, answers)]
+        return [
+            *_port_steps(settings, ports, answers),
+            *_bundle_steps(settings, answers),
+            _serial_step(ESP32_SERIAL_SCHEME_EXAMPLE),
+        ]
 
     def resolve(answers: Answers) -> tuple[Settings, Job]:
         updated = _with_bundle(_with_port(settings, answers), answers)
-        return updated, solo_flash_job(updated, product)
+        return updated, solo_flash_job(updated, product, answers.get("serial"))
 
     profile = SOLO_PROFILES[product]
     return _job_flow(f"Flash the {product}", _solo_subtitle(profile), steps, resolve)
@@ -589,16 +603,20 @@ def solo_provision_flow(
 ) -> JobFlow:
     profile = SOLO_PROFILES[product]
 
+    def steps(answers: Answers) -> list[Step]:
+        return [
+            *_port_steps(settings, ports, answers),
+            _serial_step(ESP32_SERIAL_SCHEME_EXAMPLE),
+        ]
+
     def resolve(answers: Answers) -> tuple[Settings, Job]:
         updated = _with_port(settings, answers)
-        return updated, SoloProvisionJob(profile, updated.solo_port, updated.solo_manufacturer)
+        serial = answers.get("serial") or None
+        return updated, SoloProvisionJob(
+            profile, updated.solo_port, updated.solo_manufacturer, serial
+        )
 
-    return _job_flow(
-        f"Provision the {product}",
-        _solo_subtitle(profile),
-        lambda answers: _port_steps(settings, ports, answers),
-        resolve,
-    )
+    return _job_flow(f"Provision the {product}", _solo_subtitle(profile), steps, resolve)
 
 
 def solo_read_flow(
@@ -739,7 +757,11 @@ def _solo_record(
 
 
 def _solo_config_rows(
-    profile: BoardProfile, manufacturer: str, record: ProfileRecord, record_label: str
+    profile: BoardProfile,
+    manufacturer: str,
+    record: ProfileRecord,
+    record_label: str,
+    serial: str | None,
 ) -> list[Field]:
     return [
         ("Manufacturer", manufacturer),
@@ -747,15 +769,16 @@ def _solo_config_rows(
         ("CAN IDs", can_ids_text(*profile.boot_ids)),
         ("Profile", describe_profile_record(record)),
         ("Record", record_label),
+        ("Serial", _serial_text(serial, ESP32_SERIAL_SCHEME_EXAMPLE)),
     ]
 
 
-def _serial_text(serial: str | None) -> str:
+def _serial_text(serial: str | None, example: str = SERIAL_SCHEME_EXAMPLE) -> str:
     if not serial:
         return "none (a serial already on the board is kept)"
     if serial_follows_scheme(serial):
         return serial
-    return f"{serial}  (not the standard form, like {SERIAL_SCHEME_EXAMPLE})"
+    return f"{serial}  (not the standard form, like {example})"
 
 
 def _migration_range() -> str:
@@ -849,7 +872,7 @@ def summary(job: Job) -> Confirm:
             if job.migrate_stock or profile.always_migrates_stock:
                 rows.append(("Erase first", f"{_migration_range()} (stock leftovers)"))
             record, label = _solo_record(profile, _solo_record_version(job.bundle_dir, job.tag))
-            rows += _solo_config_rows(profile, job.manufacturer, record, label)
+            rows += _solo_config_rows(profile, job.manufacturer, record, label, job.serial)
             return Confirm(f"Flash the {profile.product}", tuple(rows), "Flash")
         case SoloProvisionJob():
             rows = [
@@ -866,6 +889,7 @@ def summary(job: Job) -> Confirm:
                     job.manufacturer,
                     job.profile.record,
                     "v2 if the board already holds a v2 record, else v1",
+                    job.serial,
                 ),
             ]
             return Confirm(f"Provision the {job.profile.product}", tuple(rows), "Provision")
