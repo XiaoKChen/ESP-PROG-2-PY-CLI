@@ -49,7 +49,8 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              when the node already holds a valid v2 record; v1 everywhere else.
              A unit serial record is written only by flash and only together with the config
              block (both sit in one data-flash erase block): never by write_dfu_config, and
-             not yet on the ESP32 paths.
+             not yet on the ESP32 paths. No error message carries a serial or the bytes of
+             the image: the TUI saves error text in its state file.
 Concurrency: calls block until hardware I/O finishes; progress and log callbacks fire on the
              calling thread, so the TUI runs these functions in worker threads.
 Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also when a running
@@ -472,7 +473,7 @@ def flash(
         raise FileNotFoundError(f"Firmware file not found: {hex_path}")
 
     # Fail fast on bad names/IDs/serial before touching hardware.
-    config_block = _config_block_or_none(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
+    config_image = _config_image_or_none(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
 
     def _log(msg: str) -> None:
         if log is not None:
@@ -508,8 +509,8 @@ def flash(
             )
         programmer = FileProgrammer(session, progress=progress)
         programmer.program(str(hex_path))
-        if config_block is not None:
-            _program_config_block(session, config_block, _log)
+        if config_image is not None:
+            _program_config_image(session, config_image, _log)
             if serial:
                 _log(
                     "The unit serial is reported only by bootloaders that know its record "
@@ -751,17 +752,17 @@ def flash_psoc6(
             logger.debug("session close failed for %s", probe.unique_id, exc_info=True)
 
 
-def _config_block_or_none(
+def _config_image_or_none(
     manufacturer: str | None,
     product: str | None,
     boot_cmd_id: int | None = None,
     boot_reply_id: int | None = None,
     serial: str | None = None,
 ) -> bytes | None:
-    """Build the DFU config block, or ``None`` when no names are given.
+    """Build the image written at the config base, or ``None`` when no names are given.
 
-    With a ``serial`` the bytes also hold the unit serial record after the block
-    (``dfu_config.build_config_image``).
+    The image is the DFU config block alone, or with a ``serial`` the block followed by
+    the unit serial record (``dfu_config.build_config_image``).
 
     Raises:
         InvalidNameError: if only one name is supplied or a name or the serial
@@ -788,17 +789,20 @@ def _config_block_or_none(
     return build_config_image(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
 
 
-def _program_config_block(session: Session, block: bytes, log: LogCallback) -> None:
-    """Program ``block`` to the DFU config address via the flash algorithm and
-    read-back-verify. Assumes the target is already halted in this ``session``.
+def _program_config_image(session: Session, image: bytes, log: LogCallback) -> None:
+    """Program ``image`` (the DFU config block, alone or followed by the unit serial
+    record) to the DFU config address via the flash algorithm and read-back-verify.
+    Assumes the target is already halted in this ``session``.
     """
     from pyocd.flash.loader import FlashLoader
 
-    from .dfu_config import CONFIG_ADDRESS, DATA_FLASH_ENABLE_ADDR
+    from .dfu_config import CONFIG_ADDRESS, DATA_FLASH_ENABLE_ADDR, SERIAL_RECORD_OFFSET
 
-    log(f"Writing DFU config block ({len(block)} bytes) @ 0x{CONFIG_ADDRESS:08X}")
+    holds_record = len(image) > SERIAL_RECORD_OFFSET
+    content = "DFU config block and unit serial record" if holds_record else "DFU config block"
+    log(f"Writing {content} ({len(image)} bytes) @ 0x{CONFIG_ADDRESS:08X}")
     loader = FlashLoader(session, no_reset=True)
-    loader.add_data(CONFIG_ADDRESS, block)
+    loader.add_data(CONFIG_ADDRESS, image)
     loader.commit()
 
     # The RA4M1 data-flash region (0x40100000) is unreadable over SWD until data-flash
@@ -809,13 +813,14 @@ def _program_config_block(session: Session, block: bytes, log: LogCallback) -> N
     session.target.write_memory(DATA_FLASH_ENABLE_ADDR, 0x01, transfer_size=8)
     time.sleep(0.001)  # generously covers the 6 us tDSTOP requirement.
 
-    readback = bytes(session.target.read_memory_block8(CONFIG_ADDRESS, len(block)))
-    if readback != block:
+    readback = bytes(session.target.read_memory_block8(CONFIG_ADDRESS, len(image)))
+    if readback != image:
+        # Never the bytes themselves: they hold the unit serial (see the module Invariants).
         raise FlashFailedError(
-            f"DFU config read-back mismatch at 0x{CONFIG_ADDRESS:08X}: "
-            f"wrote {block.hex()}, read {readback.hex()}"
+            f"DFU config read-back mismatch at 0x{CONFIG_ADDRESS:08X}: first difference at "
+            f"+0x{_first_difference(image, readback):X} ({len(image)} bytes written)"
         )
-    log("DFU config verified.")
+    log("DFU config and unit serial record verified." if holds_record else "DFU config verified.")
 
 
 def write_dfu_config(
@@ -848,7 +853,7 @@ def write_dfu_config(
     try:
         _log("Reset/halt target")
         session.target.reset_and_halt()
-        _program_config_block(session, block, _log)
+        _program_config_image(session, block, _log)
         _log("Resetting target")
         session.target.reset()
         _log("Done.")

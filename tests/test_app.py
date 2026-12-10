@@ -42,6 +42,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.cells import cell_len
@@ -621,6 +622,62 @@ def test_bootloader_wizard_flashes_the_typed_serial_and_never_keeps_it(
         await pilot.press("escape")  # clear the dashboard filter
         # The next board's flash starts with a blank serial again.
         await walk_to_the_serial_step(app, pilot)
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+def fail_every_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake pyOCD under the real flasher.flash: writes are accepted, every read is zeros."""
+
+    class Accepting:
+        def __init__(self, _session: object, **_kwargs: object) -> None:
+            pass
+
+        def program(self, _file: str) -> None:
+            pass
+
+        def add_data(self, _address: int, _data: bytes) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+    target = SimpleNamespace(
+        reset_and_halt=lambda: None,
+        reset=lambda: None,
+        write_memory=lambda *_args, **_kwargs: None,
+        read_memory_block8=lambda _address, size: [0] * size,
+    )
+    session = SimpleNamespace(open=lambda: None, close=lambda: None, target=target)
+    monkeypatch.setattr(flasher, "_choose_raw", lambda _id: SimpleNamespace(unique_id="fake"))
+    monkeypatch.setattr(flasher, "_open_session", lambda _probe, _frequency: session)
+    monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", Accepting)
+    monkeypatch.setattr("pyocd.flash.loader.FlashLoader", Accepting)
+
+
+def test_a_failed_bootloader_flash_keeps_the_serial_out_of_the_state_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    detect_ra4m1(monkeypatch)
+    fail_every_readback(monkeypatch)
+    state_file = tmp_path / "state.json"
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await settle(app, pilot)
+        await type_text(pilot, "bootloader")
+        await pilot.press("enter", "enter")  # open the wizard, accept the bundled image
+        await type_text(pilot, "idu radar")
+        await pilot.press("enter", "enter")  # pick the device, keep the manufacturer
+        await type_text(pilot, SERIAL)
+        await pilot.press("enter", "y")
+        await settle(app, pilot)
+        # The failure is the read-back of the image that holds the serial, and it is saved.
+        assert [recent.ok for recent in app.recents] == [False]
+        assert "read-back mismatch" in app.recents[0].message
+        saved = state_file.read_text(encoding="utf-8")
+        assert "read-back mismatch" in saved
+        assert SERIAL not in saved
+        assert SERIAL.encode().hex() not in saved.lower()
 
     run_app(check, (240, 24), FlasherApp(state_path=state_file))
 

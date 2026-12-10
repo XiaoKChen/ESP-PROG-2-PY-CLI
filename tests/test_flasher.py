@@ -34,7 +34,9 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               invalid serial, each before any probe is chosen and before it logs anything;
               flash (pyOCD faked) programming and reading back the 300-byte block-plus-record
               image at CONFIG_ADDRESS with a serial (the bundled bootloader included) and the
-              80-byte block alone without one, and logging who reports the serial,
+              80-byte block alone without one, logging what it writes and who reports the
+              serial; a read-back difference in the block or the record failing with a
+              message that holds neither the serial nor its hex,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -1340,17 +1342,24 @@ def test_flash_rejects_an_invalid_serial_before_choosing_a_probe(
     assert logged == []
 
 
-def _flash_with_fake_pyocd(
-    monkeypatch: pytest.MonkeyPatch, hex_path: Path, serial: str | None
-) -> tuple[list[tuple[int, bytes]], list[tuple[int, int]], list[str]]:
-    """Run flasher.flash for "Acme"/"Widget-1" against a faked pyOCD.
+_ERASE_BLOCK_SIZE = 0x400
+_ACME_BLOCK = build_config_block("Acme", "Widget-1", 0x700, 0x701)
+_GAP = b"\xff" * (SERIAL_RECORD_OFFSET - BLOCK_SIZE)
+DataFlashAccess = tuple[str, int, int | bytes]
 
-    Returns the data-flash writes as (address, bytes), the read-backs as (address, size)
-    and the log lines. The fake target reads back whatever was last written.
+
+def _fake_pyocd(
+    monkeypatch: pytest.MonkeyPatch, corrupt_at: int | None = None
+) -> list[DataFlashAccess]:
+    """Fake pyOCD under flasher: the 1 KB config erase block.
+
+    Returns the list the data-flash accesses are appended to, in order: ("read", address,
+    size) and ("write", address, the bytes given). A write replaces the whole erase block,
+    as the bundled data-flash algorithm's 1 KB page does. ``corrupt_at`` flips the byte
+    stored at that offset by every write.
     """
-    written: list[tuple[int, bytes]] = []
-    read_back: list[tuple[int, int]] = []
-    logged: list[str] = []
+    accesses: list[DataFlashAccess] = []
+    erase_block = bytearray(b"\xff" * _ERASE_BLOCK_SIZE)
 
     class FakeProgrammer:
         def __init__(self, _session: object, **_kwargs: object) -> None:
@@ -1364,14 +1373,20 @@ def _flash_with_fake_pyocd(
             pass
 
         def add_data(self, address: int, data: bytes) -> None:
-            written.append((address, bytes(data)))
+            accesses.append(("write", address, bytes(data)))
+            offset = address - CONFIG_ADDRESS
+            erase_block[:] = b"\xff" * _ERASE_BLOCK_SIZE
+            erase_block[offset : offset + len(data)] = data
+            if corrupt_at is not None:
+                erase_block[corrupt_at] ^= 0x01
 
         def commit(self) -> None:
             pass
 
     def read_memory_block8(address: int, size: int) -> list[int]:
-        read_back.append((address, size))
-        return list(written[-1][1])
+        accesses.append(("read", address, size))
+        offset = address - CONFIG_ADDRESS
+        return list(erase_block[offset : offset + size])
 
     target = SimpleNamespace(
         reset_and_halt=lambda: None,
@@ -1384,7 +1399,12 @@ def _flash_with_fake_pyocd(
     monkeypatch.setattr(flasher, "_open_session", lambda _probe, _frequency: session)
     monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", FakeProgrammer)
     monkeypatch.setattr("pyocd.flash.loader.FlashLoader", FakeLoader)
+    return accesses
 
+
+def _flash_acme(hex_path: Path, serial: str | None) -> list[str]:
+    """Run flasher.flash for "Acme"/"Widget-1" (see ``_ACME_BLOCK``); return the log lines."""
+    logged: list[str] = []
     flasher.flash(
         hex_path,
         manufacturer="Acme",
@@ -1394,7 +1414,12 @@ def _flash_with_fake_pyocd(
         serial=serial,
         log=logged.append,
     )
-    return written, read_back, logged
+    return logged
+
+
+def _config_accesses(image: bytes) -> list[DataFlashAccess]:
+    """What every config write does: write ``image``, then read it back."""
+    return [("write", CONFIG_ADDRESS, image), ("read", CONFIG_ADDRESS, len(image))]
 
 
 @pytest.mark.parametrize("bundled", [False, True], ids=["another-image", "bundled-bootloader"])
@@ -1403,30 +1428,58 @@ def test_flash_writes_and_verifies_the_block_and_the_serial_record_in_one_image(
 ) -> None:
     hex_path = flasher.find_default_hex() if bundled else _boot_hex(tmp_path)
     assert hex_path is not None
+    accesses = _fake_pyocd(monkeypatch)
 
-    written, read_back, logged = _flash_with_fake_pyocd(monkeypatch, hex_path, _SERIAL)
+    logged = _flash_acme(hex_path, _SERIAL)
 
-    block = build_config_block("Acme", "Widget-1", 0x700, 0x701)
-    gap = b"\xff" * (SERIAL_RECORD_OFFSET - BLOCK_SIZE)
-    image = block + gap + build_serial_record(_SERIAL)
+    image = _ACME_BLOCK + _GAP + build_serial_record(_SERIAL)
     assert len(image) == SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE == 300
-    assert written == [(CONFIG_ADDRESS, image)]
-    assert read_back == [(CONFIG_ADDRESS, len(image))]
+    assert accesses == _config_accesses(image)
+    wrote = f"Writing DFU config block and unit serial record (300 bytes) @ 0x{CONFIG_ADDRESS:08X}"
+    verified = "DFU config and unit serial record verified."
     # An older bootloader ignores the record, so the flash says who reports the serial.
-    serial_lines = [line for line in logged if "unit serial" in line]
-    assert len(serial_lines) == 1 and LAST_RELEASE_WITHOUT_SERIAL in serial_lines[0]
-    assert logged.index("DFU config verified.") < logged.index(serial_lines[0])
+    reported_by = logged[logged.index(verified) + 1]
+    assert logged.index(wrote) < logged.index(verified)
+    assert "unit serial is reported only by" in reported_by
+    assert LAST_RELEASE_WITHOUT_SERIAL in reported_by
 
 
 @pytest.mark.parametrize("serial", [None, ""])
 def test_flash_without_a_serial_writes_the_80_byte_block_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str | None
 ) -> None:
-    written, read_back, logged = _flash_with_fake_pyocd(monkeypatch, _boot_hex(tmp_path), serial)
+    accesses = _fake_pyocd(monkeypatch)
 
-    assert written == [(CONFIG_ADDRESS, build_config_block("Acme", "Widget-1", 0x700, 0x701))]
-    assert read_back == [(CONFIG_ADDRESS, BLOCK_SIZE)]
+    logged = _flash_acme(_boot_hex(tmp_path), serial)
+
+    assert accesses == _config_accesses(_ACME_BLOCK)
+    assert f"Writing DFU config block (80 bytes) @ 0x{CONFIG_ADDRESS:08X}" in logged
+    assert "DFU config verified." in logged
     assert not [line for line in logged if "unit serial" in line]
+
+
+@pytest.mark.parametrize(
+    "corrupt_at",
+    [0x10, SERIAL_RECORD_OFFSET, SERIAL_RECORD_OFFSET + 0x08, SERIAL_RECORD_OFFSET + 0x2B],
+    ids=["block", "record-magic", "record-serial", "record-crc"],
+)
+def test_flash_fails_on_a_readback_difference_without_showing_the_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, corrupt_at: int
+) -> None:
+    _fake_pyocd(monkeypatch, corrupt_at=corrupt_at)
+
+    with pytest.raises(FlashFailedError) as failure:
+        _flash_acme(_boot_hex(tmp_path), _SERIAL)
+
+    # The message ends up in the TUI's saved Recent runs, so it names a place, never bytes.
+    message = str(failure.value)
+    assert message == (
+        f"DFU config read-back mismatch at 0x{CONFIG_ADDRESS:08X}: first difference at "
+        f"+0x{corrupt_at:X} (300 bytes written)"
+    )
+    for text in (message, repr(failure.value)):
+        assert _SERIAL not in text
+        assert _SERIAL.encode().hex() not in text.lower()
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in
