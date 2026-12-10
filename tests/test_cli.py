@@ -11,13 +11,18 @@ Covers:       --version printing the package version and exiting 0; --provision-
               --migrate-stock passed through, and an unknown board exiting 2; --serial
               reaching flasher.flash with --flash and a device, its off-scheme warning (still
               flashing), an empty one meaning none, and its refusals (exit 2, nothing flashed):
-              without --flash, with --flash plus a flag that runs instead of it (--list,
-              --detect, --update-probe-fw, --flash-app, --flash-psoc6, --flash-probe), with a
-              node flag or --flash-solo, with no device, and as invalid text (too long,
-              non-ASCII, a space at either end, spaces only, a comma); the bundled bootloader
-              taking a serial; the interactive serial prompt after a picked device (its
-              answer stripped, end-of-input meaning none, a comma refused), and no prompt
-              after "keep bootloader default", with --product or with --serial.
+              without --flash, --provision-node or --flash-solo, with one of them plus a flag
+              that runs instead of it (--list, --detect, --update-probe-fw, --flash-app,
+              --flash-psoc6, --flash-probe), with --read-node-config, with no device, and as
+              invalid text (too long, non-ASCII, a space at either end, spaces only, a comma);
+              the bundled bootloader taking a serial; the interactive serial prompt after a
+              picked device (its answer stripped, end-of-input meaning none, a comma
+              refused), and no prompt after "keep bootloader default", with --product or
+              with --serial; --serial reaching flasher.provision_node and flasher.flash_solo
+              (none or empty meaning none, the same off-scheme warning with the ESP32
+              example, never a prompt with --provision-node, a prompt with --flash-solo only
+              when the board was picked at its prompt); --read-node-config printing the unit
+              serial or "none".
 Not covered:  argument parsing as a whole; esptool runs (tests/test_flasher.py).
 See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.py
 """
@@ -56,6 +61,7 @@ def _provision(monkeypatch: pytest.MonkeyPatch, product: str) -> dict[str, Any]:
         product=product,
         boot_cmd_id=None,
         boot_reply_id=None,
+        serial=None,
     )
     cli._provision_node(args)
     assert len(calls) == 1
@@ -83,6 +89,7 @@ def test_read_node_config_prints_the_block_and_the_board_profile(
     monkeypatch.setattr(flasher, "read_node_config", lambda *_a, **_k: node)
     cli._read_node_config("COM9")
     out = capsys.readouterr().out
+    assert out.endswith("Unit serial: none\n")
     assert "Product:      SOLO ODU Controller" in out
     assert (
         "Board profile: TWAI tx GPIO4 rx GPIO5, 250 kbit/s, hold-LOW mask 0x1800E00060046, "
@@ -101,6 +108,15 @@ def test_read_node_config_says_when_there_is_no_board_profile(
     out = capsys.readouterr().out
     assert "unprovisioned/invalid" in out
     assert "Board profile: no board profile (updater defaults: TWAI tx GPIO4" in out
+
+
+def test_read_node_config_prints_the_unit_serial(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    node = flasher.NodeConfig(None, None, "S3-001-IDU")
+    monkeypatch.setattr(flasher, "read_node_config", lambda *_a, **_k: node)
+    cli._read_node_config("COM9")
+    assert capsys.readouterr().out.endswith("Unit serial: S3-001-IDU\n")
 
 
 @pytest.mark.parametrize(
@@ -204,6 +220,7 @@ def test_flash_solo_board_choice_flashes_its_preset(
 
 
 SERIAL = "A7-1000-IDU"
+ESP32_SERIAL = "S3-001-IDU"
 # An answer that ends the input instead: Ctrl+Z (Windows) or Ctrl+D at the prompt.
 END_OF_INPUT = "\x04"
 
@@ -278,19 +295,22 @@ def test_an_empty_serial_needs_no_device(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert [(call["product"], call["serial"]) for call in calls] == [(None, None)]
 
 
-def _runs_instead(flag: str) -> str:
+def _runs_instead(flag: str, writer: str = "--flash") -> str:
     return (
-        f"--serial would not be written: {flag} runs instead of --flash when both are given. "
-        f"Run --flash and --serial without {flag}.\n"
+        f"--serial would not be written: {flag} runs instead of {writer} when both are given. "
+        f"Run {writer} and --serial without {flag}.\n"
     )
+
+
+_NO_WRITER = "--serial only applies with --flash, --provision-node or --flash-solo.\n"
 
 
 @pytest.mark.parametrize(
     ("mode", "error"),
     [
-        ([], "--serial only applies with --flash.\n"),
-        (["--detect"], "--serial only applies with --flash.\n"),
-        (["--flash-app", "app.bin"], "--serial only applies with --flash.\n"),
+        ([], _NO_WRITER),
+        (["--detect"], _NO_WRITER),
+        (["--flash-app", "app.bin"], _NO_WRITER),
         # main() acts on each of these before --flash and returns, so --flash never runs.
         (["--flash", "--list"], _runs_instead("--list")),
         (["--flash", "--detect"], _runs_instead("--detect")),
@@ -300,6 +320,13 @@ def _runs_instead(flag: str) -> str:
         (["--flash", "--flash-probe"], _runs_instead("--flash-probe")),
         # With several, the one named is the one that would run.
         (["--flash", "--flash-probe", "--detect"], _runs_instead("--detect")),
+        # They run before the ESP32 flags too, and the message names the flag that loses.
+        (["--provision-node", "--list"], _runs_instead("--list", "--provision-node")),
+        (["--flash-solo", "odu", "--detect"], _runs_instead("--detect", "--flash-solo")),
+        (
+            ["--flash", "--flash-solo", "odu", "--flash-probe"],
+            _runs_instead("--flash-probe", "--flash-solo"),
+        ),
     ],
     ids=[
         "no-mode",
@@ -312,6 +339,9 @@ def _runs_instead(flag: str) -> str:
         "flash-and-flash-psoc6",
         "flash-and-flash-probe",
         "flash-and-two-others",
+        "provision-node-and-list",
+        "flash-solo-and-detect",
+        "flash-and-flash-solo-and-flash-probe",
     ],
 )
 def test_serial_that_no_flash_would_write_exits_2_before_touching_hardware(
@@ -329,9 +359,12 @@ def test_serial_that_no_flash_would_write_exits_2_before_touching_hardware(
         "flash_psoc6",
         "flash_probe",
         "find_probe_serial",
+        "provision_node",
+        "flash_solo",
+        "fetch_solo_bundle",
     ):
         monkeypatch.setattr(flasher, name, _fail_if_called)
-    argv = [*mode, "--product", "IDU Controller", "--serial", SERIAL]
+    argv = [*mode, "--port", "COM9", "--product", "IDU Controller", "--serial", SERIAL]
     monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
     with pytest.raises(SystemExit) as exc:
         cli.main()
@@ -356,27 +389,138 @@ def test_an_empty_serial_does_not_refuse_a_flag_that_runs_instead_of_flash(
 @pytest.mark.parametrize(
     "mode",
     [
-        ["--provision-node", "--product", "IDU Radar"],
         ["--read-node-config"],
-        ["--flash-solo", "odu"],
-        ["--flash", "--provision-node", "--product", "IDU Radar"],
+        # --provision-node would run, but a read was asked for too: refused, not guessed.
+        ["--read-node-config", "--provision-node", "--product", "IDU Radar"],
+        ["--read-node-config", "--flash"],
     ],
-    ids=["provision-node", "read-node-config", "flash-solo", "flash-and-provision-node"],
+    ids=["read-node-config", "read-and-provision-node", "read-and-flash"],
 )
-def test_serial_with_an_esp32_flag_exits_2_before_touching_the_board(
+def test_serial_with_read_node_config_exits_2_before_touching_the_board(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: list[str]
 ) -> None:
     for name in ("flash", "provision_node", "read_node_config", "flash_solo", "fetch_solo_bundle"):
         monkeypatch.setattr(flasher, name, _fail_if_called)
-    argv = [*mode, "--port", "COM9", "--serial", SERIAL]
+    argv = [*mode, "--port", "COM9", "--serial", ESP32_SERIAL]
     monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
     assert capsys.readouterr().err == (
-        "--serial is only written by --flash (RA4M1) for now: writing the unit serial "
-        "record to an ESP32-S3 board's cancfg partition is not supported yet.\n"
+        "--serial is not allowed with --read-node-config: it prints the unit serial on the "
+        "board and writes nothing.\n"
     )
+
+
+def _run_node_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    argv: list[str],
+    answers: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Run ``argv --port COM9`` with ``flasher.<name>`` recorded; return its kwargs per call.
+
+    ``answers`` makes stdin a terminal whose prompts are answered in order (one too many
+    fails the test); without it stdin is not a terminal and any prompt fails the test.
+    """
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(flasher, name, lambda *_a, **kw: calls.append(kw))
+    stdin = io.StringIO()
+    monkeypatch.setattr(stdin, "isatty", lambda: answers is not None)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    pending = iter(answers or [])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(pending))
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv, "--port", "COM9"])
+    cli.main()
+    assert list(pending) == []
+    return calls
+
+
+_PROVISION = ["--provision-node", "--product", "SOLO IDU Controller"]
+_FLASH_SOLO = ["--flash-solo", "idu", "--bundle", "bundle"]
+_ESP32_WRITERS = pytest.mark.parametrize(
+    ("name", "mode"),
+    [("provision_node", _PROVISION), ("flash_solo", _FLASH_SOLO)],
+    ids=["provision-node", "flash-solo"],
+)
+
+
+@_ESP32_WRITERS
+def test_an_esp32_write_passes_a_serial_in_the_standard_form_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    mode: list[str],
+) -> None:
+    calls = _run_node_flag(monkeypatch, name, [*mode, "--serial", ESP32_SERIAL])
+    assert [call["serial"] for call in calls] == [ESP32_SERIAL]
+    assert capsys.readouterr().err == ""
+
+
+@_ESP32_WRITERS
+def test_an_esp32_write_warns_about_an_off_scheme_serial_and_still_writes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    mode: list[str],
+) -> None:
+    calls = _run_node_flag(monkeypatch, name, [*mode, "--serial", "rig 7"])
+    assert [call["serial"] for call in calls] == ["rig 7"]
+    assert capsys.readouterr().err == (
+        "Warning: serial 'rig 7' is not in the standard form (like S3-001-IDU); "
+        "writing it as given.\n"
+    )
+
+
+@_ESP32_WRITERS
+@pytest.mark.parametrize("argv", [[], ["--serial", ""]], ids=["no-serial", "empty-serial"])
+def test_an_esp32_write_without_a_serial_passes_none_and_asks_nothing(
+    monkeypatch: pytest.MonkeyPatch, name: str, mode: list[str], argv: list[str]
+) -> None:
+    # stdin is a terminal here: neither flag may ask for a serial when its board was given.
+    calls = _run_node_flag(monkeypatch, name, [*mode, *argv], answers=[])
+    assert [call["serial"] for call in calls] == [None]
+
+
+def test_an_invalid_serial_is_an_argument_error_for_an_esp32_write_too(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(flasher, "provision_node", _fail_if_called)
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *_PROVISION, "--serial", "S3,001"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "argument --serial: serial must not contain a comma" in capsys.readouterr().err
+
+
+def test_the_serial_goes_to_the_node_when_provision_node_runs_instead_of_flash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # main() runs the node flag and never reaches --flash, so the serial goes to the node.
+    monkeypatch.setattr(flasher, "flash", _fail_if_called)
+    calls = _run_node_flag(
+        monkeypatch, "provision_node", ["--flash", *_PROVISION, "--serial", ESP32_SERIAL]
+    )
+    assert [call["serial"] for call in calls] == [ESP32_SERIAL]
+
+
+@pytest.mark.parametrize(
+    ("argv", "answers", "serial"),
+    [
+        # Board 2 (idu) picked at the prompt, then the serial is asked once.
+        ([], ["2", f" {ESP32_SERIAL} "], ESP32_SERIAL),
+        ([], ["2", ""], None),
+        (["--serial", ESP32_SERIAL], ["2"], ESP32_SERIAL),
+        (["--serial", ""], ["2"], None),
+    ],
+    ids=["asked", "asked-blank", "serial-given", "empty-serial-given"],
+)
+def test_flash_solo_asks_for_the_serial_only_after_a_board_picked_at_its_prompt(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], answers: list[str], serial: str | None
+) -> None:
+    mode = ["--flash-solo", "--bundle", "bundle", *argv]
+    calls = _run_node_flag(monkeypatch, "flash_solo", mode, answers=answers)
+    assert [call["serial"] for call in calls] == [serial]
 
 
 def test_serial_without_a_device_exits_2_and_flashes_nothing(

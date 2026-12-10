@@ -18,11 +18,12 @@ Invariants:  the node flags and --flash-solo never auto-detect a port — auto-d
              ID pair is fixed, so --boot-cmd-id/--boot-reply-id and --product are rejected
              with --flash-solo. --flash-probe without --port only takes the running bridge: when
              just 303A:1001 ports exist (ESP-Prog-2 in download mode or a SOLO board) it lists
-             them and exits 2. --serial is written only by --flash, together with the
-             config block, so it is rejected without --flash, with a node flag or --flash-solo
-             (not supported there yet), with a flag that runs instead of --flash
-             (_RUN_INSTEAD_OF_FLASH), and when no device is selected. The unit naming
-             scheme only warns: an off-scheme serial is still written.
+             them and exits 2. --serial is written only by --flash, --provision-node and
+             --flash-solo, together with the config block, so it is rejected without one of
+             them, with --read-node-config (which only reads), with a flag that runs instead
+             of them (_RUN_INSTEAD_OF_A_WRITE), and when no device is selected. The three
+             share one rule (_resolve_serial). The unit naming scheme only warns: an
+             off-scheme serial is still written.
 Errors:      invalid or conflicting arguments exit with code 2, as do --app-address
              without --flash-app, an empty --flash-app image, and an image or address outside the
              bootloader's app range; a failed flash, download, bundle
@@ -50,6 +51,8 @@ from .dfu_config import (
     DEFAULT_MANUFACTURER,
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
+    ESP32_SERIAL_SCHEME_EXAMPLE,
+    LAST_ESP32_RELEASE_WITHOUT_SERIAL,
     LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
     MAX_CAN_ID,
     MAX_SERIAL_LEN,
@@ -73,9 +76,10 @@ SOLO_BOARDS: Final[dict[str, str]] = {
 # argparse neither type-converts nor choice-checks it.
 _ASK_FOR_BOARD: Final = object()
 DOWNLOAD_MODE_LABEL: Final[str] = "ESP32-S3 download mode — ESP-Prog-2 or a SOLO board"
-# The args main() acts on before --flash, in its order: each runs and returns, so a --flash
-# given with one never runs. The flag is the name with "--" and dashes.
-_RUN_INSTEAD_OF_FLASH: Final[tuple[str, ...]] = (
+# The args main() acts on before --flash, --provision-node and --flash-solo, in its order:
+# each runs and returns, so one of those given with it never runs. The flag is the name with
+# "--" and dashes.
+_RUN_INSTEAD_OF_A_WRITE: Final[tuple[str, ...]] = (
     "list",
     "detect",
     "update_probe_fw",
@@ -192,13 +196,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write the DFU config block (--product required; --manufacturer, --boot-cmd-id/"
         "--boot-reply-id as for --flash) to an ESP32-S3 CAN node's cancfg partition via "
-        "esptool, verify it by read-back, then exit. Requires --port (the node's port).",
+        "esptool, verify it by read-back, then exit. --serial also writes this board's unit "
+        "serial record; without it a serial already on the node is kept. Requires --port (the "
+        "node's port).",
     )
     p.add_argument(
         "--read-node-config",
         action="store_true",
-        help="Read and print the DFU config block from an ESP32-S3 CAN node's cancfg "
-        "partition, then exit. Requires --port (the node's port).",
+        help="Read and print the DFU config block, the board profile and the unit serial "
+        "from an ESP32-S3 CAN node's cancfg partition, then exit. Requires --port (the node's "
+        "port).",
     )
     p.add_argument(
         "--flash-solo",
@@ -208,8 +215,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Flash a SOLO board (ESP32-S3) over its own USB port: the Embedded-CAN-Bootloaders "
         "bundle (bootloader, partition table, otadata, CAN updater) plus the board's cancfg "
-        "(DFU config + board profile), verified by read-back, then a separate watchdog-reset "
-        "call. "
+        "(DFU config + board profile, and with --serial this board's unit serial; without it "
+        "a serial already on the board is kept), verified by read-back, then a separate "
+        "watchdog-reset call. "
         + ", ".join(f"{board} = {product!r}" for board, product in SOLO_BOARDS.items())
         + "; omit the board to pick it interactively. Requires --port.",
     )
@@ -291,15 +299,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_serial_arg,
         default=None,
         metavar="TEXT",
-        help="With --flash and a device (--product): this board's serial text (max "
-        f"{MAX_SERIAL_LEN} printable ASCII chars, no comma, no space at either end), e.g. "
-        f"{SERIAL_SCHEME_EXAMPLE}; another form only warns. It is written as a separate unit "
-        "serial record beside the DFU config block, which stays unchanged, and replaces a "
-        "serial already on the board. Only a C RA4M1 bootloader newer than "
-        f"{LAST_RA4M1_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. Omit it, or pass "
-        "an empty one, to write no new serial: one already on the board is kept. --flash asks "
-        "for it only when the device was picked at its interactive prompt and --serial was "
-        "not given.",
+        help="With --flash and a device (--product), --provision-node or --flash-solo: this "
+        f"board's serial text (max {MAX_SERIAL_LEN} printable ASCII chars, no comma, no space "
+        f"at either end), e.g. {SERIAL_SCHEME_EXAMPLE} (RA4M1) or {ESP32_SERIAL_SCHEME_EXAMPLE} "
+        "(ESP32-S3); another form only warns. It is written as a separate unit serial record "
+        "beside the DFU config block, which stays unchanged, and replaces a serial already on "
+        "the board. Only a C RA4M1 bootloader newer than "
+        f"{LAST_RA4M1_RELEASE_WITHOUT_SERIAL} or an ESP32 updater newer than "
+        f"{LAST_ESP32_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. An ESP32 "
+        f"updater's USB serial number carries only its first {flasher.NODE_USB_SERIAL_MAX_LEN} "
+        "characters. Omit it, or pass an empty one, to write no new serial: one already on "
+        "the board is kept. Without --serial, --flash asks for it only when the device was "
+        "picked at its interactive prompt, and --flash-solo only when the board was.",
     )
     p.add_argument(
         "--freq",
@@ -325,38 +336,52 @@ def _exit_if_boot_ids_unpaired(boot_cmd_id: int | None, boot_reply_id: int | Non
 
 
 def _exit_if_serial_misplaced(args: argparse.Namespace) -> None:
-    """Exit 2 when a --serial is given to a run that is not an RA4M1 --flash."""
+    """Exit 2 when a --serial is given to a run that would not write it."""
     if not args.serial:
         return
-    if args.provision_node or args.read_node_config or args.flash_solo is not None:
+    if args.read_node_config:
         print(
-            "--serial is only written by --flash (RA4M1) for now: writing the unit serial "
-            "record to an ESP32-S3 board's cancfg partition is not supported yet.",
+            "--serial is not allowed with --read-node-config: it prints the unit serial on "
+            "the board and writes nothing.",
             file=sys.stderr,
         )
         sys.exit(2)
-    if not args.flash:
-        print("--serial only applies with --flash.", file=sys.stderr)
+    # The one main() runs when several are given.
+    if args.flash_solo is not None:
+        writer = "--flash-solo"
+    elif args.provision_node:
+        writer = "--provision-node"
+    elif args.flash:
+        writer = "--flash"
+    else:
+        print(
+            "--serial only applies with --flash, --provision-node or --flash-solo.",
+            file=sys.stderr,
+        )
         sys.exit(2)
-    run_instead = next((name for name in _RUN_INSTEAD_OF_FLASH if getattr(args, name)), None)
+    run_instead = next((name for name in _RUN_INSTEAD_OF_A_WRITE if getattr(args, name)), None)
     if run_instead is not None:
         flag = f"--{run_instead.replace('_', '-')}"
         print(
-            f"--serial would not be written: {flag} runs instead of --flash when both are "
-            f"given. Run --flash and --serial without {flag}.",
+            f"--serial would not be written: {flag} runs instead of {writer} when both are "
+            f"given. Run {writer} and --serial without {flag}.",
             file=sys.stderr,
         )
         sys.exit(2)
 
 
-def _resolve_serial(serial: str | None, product: str | None, ask: bool) -> str | None:
-    """Resolve --flash's unit serial: prompt when ``ask``, then gate and warn.
+def _resolve_serial(
+    serial: str | None, product: str | None, ask: bool, example: str = SERIAL_SCHEME_EXAMPLE
+) -> str | None:
+    """Resolve the unit serial of a config write: prompt when ``ask``, then gate and warn.
 
-    A serial with no device exits 2, because it is only written together with the config
-    block. A serial outside the unit naming scheme only warns: the scheme is never enforced.
+    The one rule for --flash, --provision-node and --flash-solo; ``example`` is the
+    standard-form serial the prompt and the warning show. A serial with no device exits 2,
+    because it is only written together with the config block. A serial outside the unit
+    naming scheme only warns: the scheme is never enforced.
     """
     if serial is None and ask:
-        serial = _prompt_serial()
+        serial = _prompt_serial(example)
     if not serial:
         return None
     if product is None:
@@ -369,18 +394,15 @@ def _resolve_serial(serial: str | None, product: str | None, ask: bool) -> str |
     if not serial_follows_scheme(serial):
         print(
             f"Warning: serial {serial!r} is not in the standard form (like "
-            f"{SERIAL_SCHEME_EXAMPLE}); writing it as given.",
+            f"{example}); writing it as given.",
             file=sys.stderr,
         )
     return serial
 
 
-def _prompt_serial() -> str:
+def _prompt_serial(example: str) -> str:
     """Ask for the unit serial once; blank or end-of-input = none."""
-    prompt = (
-        f"  Unit serial, e.g. {SERIAL_SCHEME_EXAMPLE} "
-        "(blank = none; one already on the board is kept): "
-    )
+    prompt = f"  Unit serial, e.g. {example} (blank = none; one already on the board is kept): "
     try:
         raw = input(prompt).strip()
     except EOFError:  # Ctrl+Z / Ctrl+D: no serial, like a blank answer.
@@ -406,6 +428,9 @@ def _provision_node(args: argparse.Namespace) -> None:
     )
     # A product is given, so _resolve_dfu_config always returns both names.
     assert manufacturer is not None and product is not None
+    unit_serial = _resolve_serial(
+        args.serial, product, ask=False, example=ESP32_SERIAL_SCHEME_EXAMPLE
+    )
     try:
         flasher.provision_node(
             args.port,
@@ -415,6 +440,7 @@ def _provision_node(args: argparse.Namespace) -> None:
             boot_reply_id=boot_reply_id,
             # A SOLO product rewrites the whole cancfg sector, so keep its board profile.
             profile=SOLO_PROFILES.get(product),
+            serial=unit_serial,
             log=print,
         )
     except Exception as exc:  # noqa: BLE001
@@ -463,6 +489,13 @@ def _flash_solo(args: argparse.Namespace) -> None:
         args.manufacturer, product, args.boot_cmd_id, args.boot_reply_id
     )
     assert manufacturer is not None
+    # Asked like --flash's: only when the board itself was picked at the prompt just above.
+    unit_serial = _resolve_serial(
+        args.serial,
+        product,
+        ask=args.flash_solo is _ASK_FOR_BOARD,
+        example=ESP32_SERIAL_SCHEME_EXAMPLE,
+    )
     try:
         with tempfile.TemporaryDirectory() as tmp:
             bundle_dir = args.bundle or flasher.fetch_solo_bundle(
@@ -475,6 +508,7 @@ def _flash_solo(args: argparse.Namespace) -> None:
                 app=args.app,
                 migrate_stock=args.migrate_stock,
                 manufacturer=manufacturer,
+                serial=unit_serial,
                 log=print,
             )
     except Exception as exc:  # noqa: BLE001
@@ -484,7 +518,7 @@ def _flash_solo(args: argparse.Namespace) -> None:
 
 
 def _read_node_config(port: str) -> None:
-    """Handle --read-node-config: print the node's decoded config block and board profile."""
+    """Handle --read-node-config: print the node's config block, board profile and unit serial."""
     try:
         node = flasher.read_node_config(port, log=print)
     except Exception as exc:  # noqa: BLE001
@@ -505,6 +539,7 @@ def _read_node_config(port: str) -> None:
             f"boot->host=0x{config.boot_reply_id:03X}"
         )
     print(f"Board profile: {describe_read_profile(node.profile)}")
+    print(f"Unit serial: {node.serial or 'none'}")
 
 
 def _probe_port_or_exit() -> str:
