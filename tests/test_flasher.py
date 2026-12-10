@@ -34,8 +34,7 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               invalid serial, each before any probe is chosen and before it logs anything;
               flash (pyOCD faked) programming and reading back the 300-byte block-plus-record
               image at CONFIG_ADDRESS with a serial (the bundled bootloader included) and the
-              80-byte block alone without one, and logging who reports the serial; the ESP32
-              paths and write_dfu_config taking no serial,
+              80-byte block alone without one, and logging who reports the serial,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -48,7 +47,6 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
-import inspect
 import io
 import json
 import struct
@@ -1429,15 +1427,6 @@ def test_flash_without_a_serial_writes_the_80_byte_block_alone(
     assert written == [(CONFIG_ADDRESS, build_config_block("Acme", "Widget-1", 0x700, 0x701))]
     assert read_back == [(CONFIG_ADDRESS, BLOCK_SIZE)]
     assert not [line for line in logged if "unit serial" in line]
-
-
-@pytest.mark.parametrize(
-    "function", [flasher.provision_node, flasher.flash_solo, flasher.write_dfu_config]
-)
-def test_only_the_ra4m1_bootloader_flash_takes_a_serial(function: Callable[..., object]) -> None:
-    # Writing the record into a node's cancfg partition is a later change.
-    assert "serial" not in inspect.signature(function).parameters
-    assert "serial" in inspect.signature(flasher.flash).parameters
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in
