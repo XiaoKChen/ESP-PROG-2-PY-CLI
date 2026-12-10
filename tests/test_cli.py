@@ -11,10 +11,13 @@ Covers:       --version printing the package version and exiting 0; --provision-
               --migrate-stock passed through, and an unknown board exiting 2; --serial
               reaching flasher.flash with --flash and a device, its off-scheme warning (still
               flashing), an empty one meaning none, and its refusals (exit 2, nothing flashed):
-              without --flash, with a node flag or --flash-solo, with no device, and as
-              invalid text; the bundled bootloader taking a serial; the interactive serial
-              prompt after a picked device, and no prompt after "keep bootloader default",
-              with --product or with --serial.
+              without --flash, with --flash plus a flag that runs instead of it (--list,
+              --detect, --update-probe-fw, --flash-app, --flash-psoc6, --flash-probe), with a
+              node flag or --flash-solo, with no device, and as invalid text (too long,
+              non-ASCII, a space at either end, spaces only, a comma); the bundled bootloader
+              taking a serial; the interactive serial prompt after a picked device (its
+              answer stripped, end-of-input meaning none, a comma refused), and no prompt
+              after "keep bootloader default", with --product or with --serial.
 Not covered:  argument parsing as a whole; esptool runs (tests/test_flasher.py).
 See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.py
 """
@@ -201,6 +204,8 @@ def test_flash_solo_board_choice_flashes_its_preset(
 
 
 SERIAL = "A7-1000-IDU"
+# An answer that ends the input instead: Ctrl+Z (Windows) or Ctrl+D at the prompt.
+END_OF_INPUT = "\x04"
 
 
 def _fail_if_called(*_a: object, **_k: object) -> None:
@@ -216,7 +221,8 @@ def _run_flash(
     """Run ``--flash --hex <an image> argv``; return flasher.flash's kwargs per call.
 
     ``answers`` makes stdin a terminal whose prompts are answered in order (one too many
-    prompts fails the test); without it stdin is not a terminal and a prompt fails the test.
+    prompts fails the test, and ``END_OF_INPUT`` raises EOFError); without it stdin is not a
+    terminal and a prompt fails the test.
     """
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(flasher, "flash", lambda *_a, **kw: calls.append(kw))
@@ -224,7 +230,14 @@ def _run_flash(
     monkeypatch.setattr(stdin, "isatty", lambda: answers is not None)
     monkeypatch.setattr(sys, "stdin", stdin)
     pending = iter(answers or [])
-    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(pending))
+
+    def answer(_prompt: str = "") -> str:
+        reply = next(pending)
+        if reply == END_OF_INPUT:
+            raise EOFError
+        return reply
+
+    monkeypatch.setattr(builtins, "input", answer)
     image = tmp_path / "bootloader.hex"
     monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", "--flash", "--hex", str(image), *argv])
     cli.main()
@@ -432,6 +445,15 @@ def test_a_blank_answer_to_the_serial_prompt_means_no_serial(
 ) -> None:
     calls = _run_flash(monkeypatch, tmp_path, [], answers=["", "1", ""])
     assert [(call["product"], call["serial"]) for call in calls] == [(DEVICE_NAMES[0], None)]
+
+
+def test_end_of_input_at_the_serial_prompt_means_no_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Ctrl+Z / Ctrl+D: the device already picked is still flashed, without a traceback.
+    calls = _run_flash(monkeypatch, tmp_path, [], answers=["", "1", END_OF_INPUT])
+    assert [(call["product"], call["serial"]) for call in calls] == [(DEVICE_NAMES[0], None)]
+    assert capsys.readouterr().err == ""
 
 
 def test_keeping_the_bootloader_default_asks_for_no_serial(

@@ -373,8 +373,15 @@ def _resolve_serial(serial: str | None, product: str | None, ask: bool) -> str |
 
 
 def _prompt_serial() -> str:
-    """Ask for the unit serial once; blank = none."""
-    raw = input(f"  Unit serial, e.g. {SERIAL_SCHEME_EXAMPLE} (blank = none): ").strip()
+    """Ask for the unit serial once; blank or end-of-input = none."""
+    prompt = (
+        f"  Unit serial, e.g. {SERIAL_SCHEME_EXAMPLE} "
+        "(blank = none; one already on the board is kept): "
+    )
+    try:
+        raw = input(prompt).strip()
+    except EOFError:  # Ctrl+Z / Ctrl+D: no serial, like a blank answer.
+        raw = ""
     try:
         return _serial_text(raw)
     except argparse.ArgumentTypeError as exc:
