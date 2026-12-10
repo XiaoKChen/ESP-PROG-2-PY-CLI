@@ -17,6 +17,10 @@ Not here:    USB/serial/SWD access and all flashing logic (flasher.py); the stat
 Invariants:  no flash, erase or provision starts before its wizard's confirm returns "y".
              Flashing the RA4M1 needs a Detect that found a flashable RA4M1. A SOLO port is
              never guessed: the user picks or types it. No write starts while one runs.
+             An RA4M1 unit serial reaches flasher.flash from the job alone and is shown only
+             in the session log (the typed one, and flasher.flash naming the one already on
+             the board): it is never part of the Settings or the saved state, whose Recent
+             runs hold flasher's error text, which carries no serial.
 Concurrency: flasher calls run in Textual thread workers (@work(thread=True)); results and
              progress reach the UI only via call_from_thread. Every write and serial read
              runs in the exclusive "flash" worker group, and no new one (nor a Detect) starts
@@ -457,6 +461,8 @@ class FlasherApp(App[None]):
                         f"Boot CAN IDs: host->boot=[b]0x{job.boot_cmd_id:03X}[/b] "
                         f"boot->host=[b]0x{job.boot_reply_id:03X}[/b]"
                     )
+                if job.serial:
+                    self._write_log(f"Unit serial: [b]{escape(job.serial)}[/b]")
                 self.flash_target_worker(job)
             case flows.AppFlashJob():
                 name = job.bin_path.name
@@ -565,6 +571,7 @@ class FlasherApp(App[None]):
                 product=job.product,
                 boot_cmd_id=job.boot_cmd_id,
                 boot_reply_id=job.boot_reply_id,
+                serial=job.serial,
             )
             self.call_from_thread(self._job_done, True, "Target flashed and reset.")
         except Exception as exc:  # noqa: BLE001

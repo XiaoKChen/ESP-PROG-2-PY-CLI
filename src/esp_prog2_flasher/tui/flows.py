@@ -1,7 +1,8 @@
 """What each target's wizard asks, what its answers change, and the job they start.
 
 Every write starts as a flow: the steps worth asking (image, device and CAN IDs, port,
-bundle source, ...) prefilled from the session's Settings, then the confirm summary that
+bundle source, ...) prefilled from the session's Settings, plus the RA4M1 unit serial, which
+is asked blank on every bootloader flash, then the confirm summary that
 lists the chip or board, image(s), address or layout and config — the same rows the old
 confirm dialog showed. Resolving a flow's answers yields the updated Settings and a typed
 job request; FlasherApp runs the job with the same flasher calls cli.py makes.
@@ -14,7 +15,9 @@ Not here:    running jobs and every flasher call (../app.py); the wizard and bro
              (wizard.py, browser.py); config-block encoding (dfu_config.py).
 Invariants:  a KNOWN device or SOLO preset always carries its fixed CAN ID pair from
              dfu_config.DEVICE_CAN_IDS; a custom pair is both-or-neither and 11-bit. Resolving
-             is pure: Settings change only through the returned copy.
+             is pure: Settings change only through the returned copy. A unit serial is
+             unique per board, so it rides on BootFlashJob only: it is never a Settings field
+             (so never prefilled or saved) and the config-block edit flow never asks for it.
 Errors:      bad typed input is a validation message on the field, never an exception; an RA4M1
              app image outside its bootloader's range is a Refused row on a non-actionable confirm.
 Depends on:  flasher.py constants, SerialPortInfo and pure range/metadata checks (no hardware
@@ -51,7 +54,11 @@ from ..dfu_config import (
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
     MAX_CAN_ID,
+    SERIAL_SCHEME_EXAMPLE,
+    InvalidNameError,
     boot_ids_for_device,
+    serial_follows_scheme,
+    validate_serial,
 )
 from .browser import BrowseSpec, start_folder
 from .targets import MAX_RECENT_FILES, Target
@@ -109,6 +116,7 @@ class BootFlashJob:
     product: str | None
     boot_cmd_id: int | None
     boot_reply_id: int | None
+    serial: str | None = None  # this board's serial; an answer of the flash, never a Setting
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +240,14 @@ def _reply_id(value: str, answers: Answers) -> str | None:
     return _can_id_or_blank(value, answers)
 
 
+def _serial_or_blank(value: str, _answers: Answers) -> str | None:
+    try:
+        validate_serial(value)
+    except InvalidNameError as exc:
+        return f"Invalid serial: {exc}"
+    return None
+
+
 def _job_flow(
     title: str,
     subtitle: str,
@@ -308,6 +324,20 @@ def _device_steps(settings: Settings, answers: Answers) -> list[Step]:
             )
         )
     return steps
+
+
+def _serial_steps(answers: Answers) -> list[Step]:
+    if answers.get("device") in (None, KEEP_DEFAULT_DEVICE):
+        return []
+    # No default: a serial is unique per board, so the last flash's must never be offered.
+    return [
+        TextStep(
+            "serial",
+            "Unit serial",
+            placeholder=f"blank = none (the board's is kept), e.g. {SERIAL_SCHEME_EXAMPLE}",
+            validate=_serial_or_blank,
+        )
+    ]
 
 
 def _port_steps(
@@ -481,13 +511,15 @@ def boot_flash_flow(settings: Settings) -> JobFlow:
             "Select bootloader .hex",
             settings.recent_hex,
         )
-        return [image, *_device_steps(settings, answers)]
+        return [image, *_device_steps(settings, answers), *_serial_steps(answers)]
 
     def resolve(answers: Answers) -> tuple[Settings, Job]:
         updated = _with_device(
             replace(settings, boot_hex=answers.get("image", settings.boot_hex)), answers
         )
-        return updated, boot_job(updated)
+        job = boot_job(updated)
+        serial = answers.get("serial") if job.product else None
+        return updated, replace(job, serial=serial or None)
 
     subtitle = f"RA4M1 ({flasher.TARGET_TYPE}) over SWD"
     return _job_flow("Flash the RA4M1 bootloader", subtitle, steps, resolve)
@@ -718,6 +750,14 @@ def _solo_config_rows(
     ]
 
 
+def _serial_text(serial: str | None) -> str:
+    if not serial:
+        return "none (a serial already on the board is kept)"
+    if serial_follows_scheme(serial):
+        return serial
+    return f"{serial}  (not the standard form, like {SERIAL_SCHEME_EXAMPLE})"
+
+
 def _migration_range() -> str:
     start = flasher.STOCK_MIGRATION_ERASE_OFFSET
     return f"0x{start:X}–0x{start + flasher.STOCK_MIGRATION_ERASE_SIZE - 1:X}"
@@ -750,6 +790,7 @@ def summary(job: Job) -> Confirm:
                     ("Manufacturer", job.manufacturer or ""),
                     ("Product", job.product),
                     ("CAN IDs", can_ids_text(job.boot_cmd_id, job.boot_reply_id)),
+                    ("Serial", _serial_text(job.serial)),
                 ]
             return Confirm("Flash the RA4M1 bootloader", tuple(rows), "Flash")
         case AppFlashJob():

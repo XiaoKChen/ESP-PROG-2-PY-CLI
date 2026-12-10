@@ -7,7 +7,8 @@ port), and a SOLO board's CAN bootloader bundle plus cancfg (--flash-solo, over 
 port). With no flags it launches the TUI in app.py.
 
 Owns:        the flag set and the interactive/headless DFU-config resolution (names plus boot
-             CAN ID pair); the --flash-solo board keys (SOLO_BOARDS) and board prompt; the
+             CAN ID pair); where --serial is allowed, its prompt and its off-scheme warning;
+             the --flash-solo board keys (SOLO_BOARDS) and board prompt; the
              hidden ESPTOOL_SHIM_FLAG dispatch that lets a frozen build re-exec itself as esptool.
 Not here:    the flashing engine and the SOLO bundle (flasher.py), the TUI (app.py),
              config-block encoding/decoding and the device/CAN-ID table (dfu_config.py), the
@@ -17,7 +18,11 @@ Invariants:  the node flags and --flash-solo never auto-detect a port — auto-d
              ID pair is fixed, so --boot-cmd-id/--boot-reply-id and --product are rejected
              with --flash-solo. --flash-probe without --port only takes the running bridge: when
              just 303A:1001 ports exist (ESP-Prog-2 in download mode or a SOLO board) it lists
-             them and exits 2.
+             them and exits 2. --serial is written only by --flash, together with the
+             config block, so it is rejected without --flash, with a node flag or --flash-solo
+             (not supported there yet), with a flag that runs instead of --flash
+             (_RUN_INSTEAD_OF_FLASH), and when no device is selected. The unit naming
+             scheme only warns: an off-scheme serial is still written.
 Errors:      invalid or conflicting arguments exit with code 2, as do --app-address
              without --flash-app, an empty --flash-app image, and an image or address outside the
              bootloader's app range; a failed flash, download, bundle
@@ -25,7 +30,7 @@ Errors:      invalid or conflicting arguments exit with code 2, as do --app-addr
              exits 2 only when no probe is found, otherwise 0; --read-node-config exits 0 for
              both a provisioned and an unprovisioned node.
 Depends on:  flasher.py, dfu_config.py, and app.py (imported lazily, only for the TUI).
-See also:    __main__.py, tests/test_dfu_config.py
+See also:    __main__.py, tests/test_cli.py, tests/test_dfu_config.py
 """
 
 from __future__ import annotations
@@ -45,8 +50,14 @@ from .dfu_config import (
     DEFAULT_MANUFACTURER,
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
+    LAST_RELEASE_WITHOUT_SERIAL,
     MAX_CAN_ID,
+    MAX_SERIAL_LEN,
+    SERIAL_SCHEME_EXAMPLE,
+    InvalidNameError,
     boot_ids_for_device,
+    serial_follows_scheme,
+    validate_serial,
 )
 from .flasher import TargetState
 
@@ -62,6 +73,16 @@ SOLO_BOARDS: Final[dict[str, str]] = {
 # argparse neither type-converts nor choice-checks it.
 _ASK_FOR_BOARD: Final = object()
 DOWNLOAD_MODE_LABEL: Final[str] = "ESP32-S3 download mode — ESP-Prog-2 or a SOLO board"
+# The args main() acts on before --flash, in its order: each runs and returns, so a --flash
+# given with one never runs. The flag is the name with "--" and dashes.
+_RUN_INSTEAD_OF_FLASH: Final[tuple[str, ...]] = (
+    "list",
+    "detect",
+    "update_probe_fw",
+    "flash_app",
+    "flash_psoc6",
+    "flash_probe",
+)
 
 
 def _can_id(text: str) -> int:
@@ -75,6 +96,15 @@ def _can_id(text: str) -> int:
     if not 0 <= value <= MAX_CAN_ID:
         raise argparse.ArgumentTypeError(f"CAN ID must be 0x000..0x{MAX_CAN_ID:03X}, got {text!r}")
     return value
+
+
+def _serial_arg(text: str) -> str:
+    """Return a --serial value or prompt answer after checking it (``""`` = none)."""
+    try:
+        validate_serial(text)
+    except InvalidNameError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return text
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -257,6 +287,21 @@ def _build_parser() -> argparse.ArgumentParser:
         f"Omit both to keep the bootloader default 0x{DEFAULT_BOOT_REPLY_ID:03X}.",
     )
     p.add_argument(
+        "--serial",
+        type=_serial_arg,
+        default=None,
+        metavar="TEXT",
+        help="With --flash and a device (--product): this board's serial text (max "
+        f"{MAX_SERIAL_LEN} printable ASCII chars, no comma, no space at either end), e.g. "
+        f"{SERIAL_SCHEME_EXAMPLE}; another form only warns. It is written as a separate unit "
+        "serial record beside the DFU config block, which stays unchanged, and replaces a "
+        "serial already on the board. Only a C RA4M1 bootloader newer than "
+        f"{LAST_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. Omit it, or pass an "
+        "empty one, to write no new serial: one already on the board is kept. --flash asks "
+        "for it only when the device was picked at its interactive prompt and --serial was "
+        "not given.",
+    )
+    p.add_argument(
         "--freq",
         type=int,
         default=flasher.DEFAULT_FREQUENCY_HZ,
@@ -276,6 +321,74 @@ def _exit_if_boot_ids_unpaired(boot_cmd_id: int | None, boot_reply_id: int | Non
             "--boot-cmd-id and --boot-reply-id must be given together (or both omitted).",
             file=sys.stderr,
         )
+        sys.exit(2)
+
+
+def _exit_if_serial_misplaced(args: argparse.Namespace) -> None:
+    """Exit 2 when a --serial is given to a run that is not an RA4M1 --flash."""
+    if not args.serial:
+        return
+    if args.provision_node or args.read_node_config or args.flash_solo is not None:
+        print(
+            "--serial is only written by --flash (RA4M1) for now: writing the unit serial "
+            "record to an ESP32-S3 board's cancfg partition is not supported yet.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not args.flash:
+        print("--serial only applies with --flash.", file=sys.stderr)
+        sys.exit(2)
+    run_instead = next((name for name in _RUN_INSTEAD_OF_FLASH if getattr(args, name)), None)
+    if run_instead is not None:
+        flag = f"--{run_instead.replace('_', '-')}"
+        print(
+            f"--serial would not be written: {flag} runs instead of --flash when both are "
+            f"given. Run --flash and --serial without {flag}.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+def _resolve_serial(serial: str | None, product: str | None, ask: bool) -> str | None:
+    """Resolve --flash's unit serial: prompt when ``ask``, then gate and warn.
+
+    A serial with no device exits 2, because it is only written together with the config
+    block. A serial outside the unit naming scheme only warns: the scheme is never enforced.
+    """
+    if serial is None and ask:
+        serial = _prompt_serial()
+    if not serial:
+        return None
+    if product is None:
+        print(
+            "--serial requires a device (--product): the serial is only written together "
+            "with the config block, and no block is written without a device.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not serial_follows_scheme(serial):
+        print(
+            f"Warning: serial {serial!r} is not in the standard form (like "
+            f"{SERIAL_SCHEME_EXAMPLE}); writing it as given.",
+            file=sys.stderr,
+        )
+    return serial
+
+
+def _prompt_serial() -> str:
+    """Ask for the unit serial once; blank or end-of-input = none."""
+    prompt = (
+        f"  Unit serial, e.g. {SERIAL_SCHEME_EXAMPLE} "
+        "(blank = none; one already on the board is kept): "
+    )
+    try:
+        raw = input(prompt).strip()
+    except EOFError:  # Ctrl+Z / Ctrl+D: no serial, like a blank answer.
+        raw = ""
+    try:
+        return _serial_arg(raw)
+    except argparse.ArgumentTypeError as exc:
+        print(f"Invalid serial: {exc}", file=sys.stderr)
         sys.exit(2)
 
 
@@ -530,6 +643,7 @@ def main() -> None:
     if args.app_address is not None and not args.flash_app:
         print("--app-address only applies with --flash-app.", file=sys.stderr)
         sys.exit(2)
+    _exit_if_serial_misplaced(args)
 
     if args.list:
         probes = flasher.list_probes()
@@ -638,6 +752,9 @@ def main() -> None:
         manufacturer, product, boot_cmd_id, boot_reply_id = _resolve_dfu_config(
             args.manufacturer, args.product, args.boot_cmd_id, args.boot_reply_id
         )
+        # A device that was not given as --product was picked at the prompt just above.
+        picked_at_prompt = args.product is None and product is not None
+        unit_serial = _resolve_serial(args.serial, product, ask=picked_at_prompt)
         try:
             flasher.flash(
                 hex_path,
@@ -647,6 +764,7 @@ def main() -> None:
                 product=product,
                 boot_cmd_id=boot_cmd_id,
                 boot_reply_id=boot_reply_id,
+                serial=unit_serial,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Target flash failed")

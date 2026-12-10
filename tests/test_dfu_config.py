@@ -2,13 +2,22 @@
 
 Checks build_config_block against hand-computed golden vectors and an independent re-encoding,
 plus the name and CAN ID validation rules and the frozen device-to-CAN-ID table; round-trips
-blocks through parse_config_block; and checks how flasher.py finds a node's cancfg partition
-in a synthetic ESP-IDF partition table.
+blocks through parse_config_block; does the same for the unit serial record and the RA4M1
+data-flash image that holds block and record; and checks how flasher.py finds a node's cancfg
+partition in a synthetic ESP-IDF partition table.
 
 Covers:       the 80-byte block layout and CRC, name and CAN ID validation errors, unset-ID
               encoding, the DEVICE_CAN_IDS / DEVICE_NAMES / boot_ids_for_device contract,
               parse_config_block (round-trips, v1 acceptance, bad magic/version/length/CRC,
-              erased flash, per-ID fallback for out-of-range IDs), and
+              erased flash, per-ID fallback for out-of-range IDs), the 44-byte unit serial
+              record (a golden vector pinned as literal bytes, the firmware's own, layout,
+              round-trips up to a 32-character serial, the serial rule: too long, not
+              printable ASCII, a space at either end, spaces only, a comma; an empty serial
+              refused, parse_serial_record returning None for erased or all-zero bytes, bad
+              magic/version/length/CRC, serial_len 0, a short read and a control or non-ASCII
+              byte under a valid CRC, while still reading a comma or an outer space),
+              build_config_image and with_serial_record (block, 0xFF gap, record at 0x100; the
+              unchanged 80-byte block without a serial), serial_follows_scheme, and
               flasher.parse_partition_table / cancfg_offset_from_table.
 Not covered:  programming the block to hardware, the RA4M1 data-flash read-back, and the
               esptool reads/writes of a node's flash (flasher.py).
@@ -32,14 +41,25 @@ from esp_prog2_flasher.dfu_config import (
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
     MAX_CAN_ID,
+    MAX_SERIAL_LEN,
     MAX_STRING_LEN,
+    SERIAL_RECORD_MAGIC,
+    SERIAL_RECORD_OFFSET,
+    SERIAL_RECORD_SIZE,
+    SERIAL_RECORD_VERSION,
     UNSET_CAN_ID,
     DfuConfig,
     InvalidCanIdError,
     InvalidNameError,
     boot_ids_for_device,
     build_config_block,
+    build_config_image,
+    build_serial_record,
     parse_config_block,
+    parse_serial_record,
+    serial_follows_scheme,
+    validate_serial,
+    with_serial_record,
 )
 from esp_prog2_flasher.flasher import (
     DEFAULT_CANCFG_OFFSET,
@@ -345,6 +365,240 @@ def test_v1_block_keeps_names_and_uses_default_ids() -> None:
     assert parse_config_block(v1) == DfuConfig(
         "Acme", "Widget-1", DEFAULT_BOOT_CMD_ID, DEFAULT_BOOT_REPLY_ID
     )
+
+
+# --- unit serial record ---------------------------------------------------------
+
+
+def _expected_record(
+    serial: bytes, magic: int = 0xDF5E71A1, version: int = 1, serial_len: int | None = None
+) -> bytes:
+    """Rebuild a 44-byte unit serial record independently of the module."""
+    length = len(serial) if serial_len is None else serial_len
+    body = struct.pack("<IBBH", magic, version, length, 0xFFFF)
+    body += serial + b"\xff" * (32 - len(serial))
+    assert len(body) == 40
+    return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def test_serial_record_golden_vector() -> None:
+    # Every byte is a literal, the CRC included: the same 44 bytes as k_golden_record in the
+    # bootloader's tests/test_serial_record.c, so neither side can drift without failing.
+    expected = bytes.fromhex(
+        "a1715edf"  # magic 0xDF5E71A1, little-endian
+        + "01"  # version
+        + "0a"  # serial_len 10
+        + "ffff"  # reserved
+        + ("41372d3030302d494455" + "ff" * 22)  # "A7-000-IDU" + pad
+        + "31b31fe1"  # crc32 0xE11FB331, little-endian
+    )
+    assert len(expected) == SERIAL_RECORD_SIZE == 44
+    assert build_serial_record("A7-000-IDU") == expected
+    assert parse_serial_record(expected) == "A7-000-IDU"
+    assert _expected_record(b"A7-000-IDU") == expected  # the helper the other tests use
+
+
+def test_serial_record_layout_invariants() -> None:
+    record = build_serial_record("A7-1000-IDU")
+    magic, version, serial_len, reserved = struct.unpack_from("<IBBH", record, 0)
+    assert magic == SERIAL_RECORD_MAGIC == 0xDF5E71A1
+    assert version == SERIAL_RECORD_VERSION == 1
+    assert serial_len == len("A7-1000-IDU")
+    assert reserved == 0xFFFF
+    assert record[0x08:0x28] == b"A7-1000-IDU" + b"\xff" * 21  # padded, not NUL-terminated
+    assert struct.unpack_from("<I", record, 0x28)[0] == zlib.crc32(record[:0x28])
+
+
+@pytest.mark.parametrize(
+    "serial",
+    ["A7-000-IDU", "A7-1000-IDU", "A7-999999-ODU", "rig 7", "x", "S" * MAX_SERIAL_LEN],
+)
+def test_serial_record_round_trips(serial: str) -> None:
+    record = build_serial_record(serial)
+    assert record == _expected_record(serial.encode())
+    assert parse_serial_record(record) == serial
+
+
+def test_bytes_past_the_serial_record_are_ignored() -> None:
+    assert parse_serial_record(build_serial_record("A7-000-IDU") + b"\xff" * 16) == "A7-000-IDU"
+
+
+def test_reserved_bytes_of_a_serial_record_are_ignored_on_read() -> None:
+    record = build_serial_record("A7-000-IDU")
+    body = record[:6] + b"\x00\x00" + record[8:0x28]
+    assert parse_serial_record(_reseal(body)) == "A7-000-IDU"
+
+
+_GOOD_RECORD = build_serial_record("A7-000-IDU")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(b"\xff" * SERIAL_RECORD_SIZE, id="erased-flash"),
+        pytest.param(b"\x00" * SERIAL_RECORD_SIZE, id="all-zero"),
+        pytest.param(_expected_record(b"A7-000-IDU", magic=0xDF5E71A0), id="bad-magic"),
+        pytest.param(_expected_record(b"A7-000-IDU", magic=CONFIG_MAGIC), id="config-block-magic"),
+        pytest.param(_expected_record(b"A7-000-IDU", version=0), id="version-0"),
+        pytest.param(_expected_record(b"A7-000-IDU", version=2), id="version-2"),
+        pytest.param(
+            _expected_record(b"A7-000-IDU", serial_len=MAX_SERIAL_LEN + 1), id="serial-len-33"
+        ),
+        pytest.param(_flip_byte(_GOOD_RECORD, SERIAL_RECORD_SIZE - 1), id="bad-crc"),
+        pytest.param(_flip_byte(_GOOD_RECORD, 0x08), id="corrupt-serial"),
+        pytest.param(_expected_record(b""), id="serial-len-0"),
+        pytest.param(_GOOD_RECORD[:-1], id="short-read"),
+        pytest.param(b"", id="empty"),
+    ],
+)
+def test_invalid_or_empty_serial_record_decodes_to_none(data: bytes) -> None:
+    assert parse_serial_record(data) is None
+
+
+@pytest.mark.parametrize(
+    "byte",
+    [0x1B, 0x0D, 0x0A, 0x00, 0x7F, 0x80],
+    ids=["esc", "cr", "lf", "nul", "del", "non-ascii"],
+)
+@pytest.mark.parametrize("index", [0, 5, 9], ids=["first", "middle", "last"])
+def test_a_serial_record_with_a_nonprintable_byte_decodes_to_none(byte: int, index: int) -> None:
+    # The CRC is valid, so only the byte itself can be what refuses the record: this text
+    # reaches logs and terminals.
+    serial = bytearray(b"A7-000-IDU")
+    serial[index] = byte
+    assert parse_serial_record(_expected_record(bytes(serial))) is None
+
+
+@pytest.mark.parametrize("serial", [" A7-000-IDU", "A7-000-IDU ", "A7,000-IDU", " ", "~"])
+def test_a_printable_serial_record_decodes_even_when_it_could_not_be_written(serial: str) -> None:
+    # The parser reads what is on a board; only validate_serial judges what may be written.
+    assert parse_serial_record(_expected_record(serial.encode())) == serial
+
+
+def test_serial_record_rejects_an_empty_serial() -> None:
+    # No serial means no record: that is the caller's case, not an encoding.
+    with pytest.raises(InvalidNameError, match="serial"):
+        build_serial_record("")
+
+
+def test_the_serial_limit_is_the_records_own_and_matches_the_firmware() -> None:
+    assert MAX_SERIAL_LEN == 32  # SERIAL_RECORD_STR_MAX in the bootloader's serial_record.h
+
+
+def test_rejects_too_long_serial() -> None:
+    long_serial = "x" * (MAX_SERIAL_LEN + 1)
+    with pytest.raises(InvalidNameError, match="serial"):
+        build_serial_record(long_serial)
+    with pytest.raises(InvalidNameError, match="serial"):
+        validate_serial(long_serial)
+    with pytest.raises(InvalidNameError, match="serial"):
+        build_config_image("ok", "ok", serial=long_serial)
+
+
+@pytest.mark.parametrize("bad", ["A7-000-IDÜ", "tab\tserial", "new\nline", "nul\x00", "ctrl\x7f"])
+def test_rejects_non_ascii_or_nonprintable_serial(bad: str) -> None:
+    with pytest.raises(InvalidNameError, match="serial"):
+        build_serial_record(bad)
+    with pytest.raises(InvalidNameError, match="serial"):
+        validate_serial(bad)
+    with pytest.raises(InvalidNameError, match="serial"):
+        build_config_image("ok", "ok", serial=bad)
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        (" A7-000-IDU", "must not start or end with a space"),
+        ("A7-000-IDU ", "must not start or end with a space"),
+        (" ", "must not start or end with a space"),
+        ("    ", "must not start or end with a space"),
+        ("A7,000-IDU", "must not contain a comma"),
+        (",", "must not contain a comma"),
+    ],
+    ids=["leading-space", "trailing-space", "one-space", "spaces-only", "comma", "comma-only"],
+)
+def test_rejects_a_serial_with_an_outer_space_or_a_comma(bad: str, reason: str) -> None:
+    # One rule for every entry point: the checker, the record and the image all refuse it.
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        validate_serial(bad)
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        build_serial_record(bad)
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        build_config_image("ok", "ok", serial=bad)
+
+
+@pytest.mark.parametrize("serial", ["", "rig 7", "A7-000-IDU", "S" * MAX_SERIAL_LEN])
+def test_validate_serial_accepts_free_text_and_blank(serial: str) -> None:
+    validate_serial(serial)  # must not raise
+
+
+def test_config_image_is_the_block_a_gap_and_the_record_at_0x100() -> None:
+    image = build_config_image("Acme", "Widget-1", 0x700, 0x701, "A7-000-IDU")
+    assert SERIAL_RECORD_OFFSET == 0x100
+    assert len(image) == 0x100 + 44 == 300
+    assert image[:BLOCK_SIZE] == _expected_block(b"Acme", b"Widget-1", 0x700, 0x701)
+    assert image[BLOCK_SIZE:0x100] == b"\xff" * (0x100 - BLOCK_SIZE)
+    assert image[0x100:] == _expected_record(b"A7-000-IDU")
+    # Each half still decodes on its own, as the firmware reads them.
+    assert parse_config_block(image) == DfuConfig("Acme", "Widget-1", 0x700, 0x701)
+    assert parse_serial_record(image[SERIAL_RECORD_OFFSET:]) == "A7-000-IDU"
+
+
+def test_with_serial_record_lays_a_record_out_as_read_without_checking_it() -> None:
+    block = build_config_block("Acme", "Widget-1", 0x700, 0x701)
+    # A record this tool would not write (a comma, reserved bytes of zero) is kept as it is.
+    record = _reseal(struct.pack("<IBBH", 0xDF5E71A1, 1, 6, 0) + b"rig, 7" + b"\xff" * 26)
+    image = with_serial_record(block, record)
+    assert image == block + b"\xff" * (0x100 - BLOCK_SIZE) + record
+    assert parse_serial_record(image[SERIAL_RECORD_OFFSET:]) == "rig, 7"
+    assert build_config_image("Acme", "Widget-1", 0x700, 0x701, "A7-000-IDU") == (
+        with_serial_record(block, build_serial_record("A7-000-IDU"))
+    )
+
+
+@pytest.mark.parametrize("serial", [None, ""])
+def test_config_image_without_a_serial_is_the_unchanged_80_byte_block(serial: str | None) -> None:
+    image = build_config_image("Acme", "Widget-1", 0x700, 0x701, serial)
+    assert image == build_config_block("Acme", "Widget-1", 0x700, 0x701)
+    assert image == _expected_block(b"Acme", b"Widget-1", 0x700, 0x701)
+    assert len(image) == BLOCK_SIZE == 80
+
+
+def test_config_image_validates_names_and_ids_like_the_block() -> None:
+    with pytest.raises(InvalidNameError, match="product"):
+        build_config_image("ok", "x" * (MAX_STRING_LEN + 1), serial="A7-000-IDU")
+    with pytest.raises(InvalidCanIdError, match="together"):
+        build_config_image("ok", "ok", 0x100, None, "A7-000-IDU")
+
+
+@pytest.mark.parametrize(
+    "serial", ["A7-000-IDU", "A7-1000-IDU", "A7-999999-ODU", "S3-001-IDU", "Z0-12345-XDU"]
+)
+def test_serial_in_the_unit_naming_scheme(serial: str) -> None:
+    assert serial_follows_scheme(serial)
+
+
+@pytest.mark.parametrize(
+    "serial",
+    [
+        "",
+        "a7-000-IDU",  # lowercase model letter
+        "A7-00-IDU",  # two digits
+        "AA-000-IDU",  # no model digit
+        "A77-000-IDU",  # two model digits
+        "A7-000-IDX",  # does not end in DU
+        "A7-000-iDU",  # lowercase unit letter
+        "A7-000-DU",  # no unit letter
+        "A7_000_IDU",  # wrong separator
+        "A7-00a-IDU",  # letter among the digits
+        " A7-000-IDU",
+        "A7-000-IDU ",
+        "A7-000-IDU\n",
+        "A7-٠٠٠-IDU",  # non-ASCII digits
+    ],
+)
+def test_serial_outside_the_unit_naming_scheme(serial: str) -> None:
+    assert not serial_follows_scheme(serial)
 
 
 # --- flasher partition-table parsing (node cancfg lookup) ---------------------

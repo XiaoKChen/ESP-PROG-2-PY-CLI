@@ -11,6 +11,12 @@ Covers:       mounting at 80x24 and 120x40 with every panel and every target's d
               SOLO flash wizard (n/esc cancel, y flashes like
               cli.py's --flash-solo), provision and read config like --provision-node and
               --read-node-config; the RA4M1 bootloader wizard with a known and a custom device;
+              its unit serial (asked after the manufacturer only with a device, validated,
+              blank = none with the confirm row saying the board's is kept, on the confirm
+              summary with an off-scheme note, in the log and in the flasher.flash call, never
+              in Settings or the state file, also not after a flash whose read-back failed
+              (the real flasher.flash over a faked pyOCD), never prefilled on the next flash,
+              and absent from the config-block edit flow);
               the RA4M1 app flash confirm's Metadata row (erase, covered) on one line of
               the 80x24 confirm pane, its Refused row (no Address or Metadata, no y hint, y
               ignored, n closes) for an image outside the bootloader's app range, the app
@@ -38,6 +44,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.cells import cell_len
@@ -552,9 +559,10 @@ def test_bootloader_wizard_with_a_known_device_fixes_its_can_ids(
         await pilot.press("enter", "enter")  # accept the bundled image
         assert wizard(app).step is not None and wizard(app).step.key == "device"
         await type_text(pilot, device.lower())
-        await pilot.press("enter", "enter")  # pick the device, keep the manufacturer
+        await pilot.press("enter", "enter", "enter")  # the device, the manufacturer, no serial
         rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
         assert rows["Product"] == device
+        assert rows["Serial"] == "none (a serial already on the board is kept)"
         await pilot.press("y")
         await settle(app, pilot)
         assert len(calls) == 1
@@ -564,8 +572,169 @@ def test_bootloader_wizard_with_a_known_device_fixes_its_can_ids(
         assert kwargs["product"] == device
         assert kwargs["manufacturer"] == DEFAULT_MANUFACTURER
         assert (kwargs["boot_cmd_id"], kwargs["boot_reply_id"]) == DEVICE_CAN_IDS[device]
+        assert kwargs["serial"] is None
 
     run_app(check)
+
+
+SERIAL = "A7-1000-IDU"
+
+
+def test_bootloader_wizard_flashes_the_typed_serial_and_never_keeps_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    detect_ra4m1(monkeypatch)
+    calls = record_calls(monkeypatch, "flash")
+    state_file = tmp_path / "state.json"
+
+    async def walk_to_the_serial_step(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await type_text(pilot, "bootloader")
+        await pilot.press("enter", "enter")  # open the wizard, accept the bundled image
+        await type_text(pilot, "idu radar")
+        await pilot.press("enter", "enter")  # pick the device, keep the manufacturer
+        step = wizard(app).step
+        assert isinstance(step, TextStep) and step.key == "serial"
+        assert wizard(app).text_input.value == ""
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await settle(app, pilot)
+        await walk_to_the_serial_step(app, pilot)
+        await type_text(pilot, SERIAL)
+        await pilot.press("enter")
+        rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
+        assert rows["Serial"] == SERIAL
+        await pilot.press("y")
+        await settle(app, pilot)
+        assert len(calls) == 1
+        hex_path, kwargs = calls[0]
+        assert hex_path == flasher.find_default_hex()
+        assert isinstance(kwargs, dict)
+        assert (kwargs["product"], kwargs["serial"]) == ("IDU Radar", SERIAL)
+        # The device is remembered; the serial is in no setting and not in the state file.
+        assert app.settings.boot_device == "IDU Radar"
+        assert SERIAL not in repr(app.settings)
+        assert [recent.ok for recent in app.recents] == [True]
+        assert SERIAL not in state_file.read_text(encoding="utf-8")
+        await pilot.press("slash", "l")
+        await pilot.pause()
+        log = "".join(line.text for line in app.screen.query_one(RichLog).lines)
+        assert f"Unit serial: {SERIAL}" in log
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("escape")  # clear the dashboard filter
+        # The next board's flash starts with a blank serial again.
+        await walk_to_the_serial_step(app, pilot)
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+def fail_every_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake pyOCD under the real flasher.flash: writes are accepted, every read is zeros."""
+
+    class Accepting:
+        def __init__(self, _session: object, **_kwargs: object) -> None:
+            pass
+
+        def program(self, _file: str) -> None:
+            pass
+
+        def add_data(self, _address: int, _data: bytes) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+    target = SimpleNamespace(
+        reset_and_halt=lambda: None,
+        reset=lambda: None,
+        write_memory=lambda *_args, **_kwargs: None,
+        read_memory_block8=lambda _address, size: [0] * size,
+    )
+    session = SimpleNamespace(open=lambda: None, close=lambda: None, target=target)
+    monkeypatch.setattr(flasher, "_choose_raw", lambda _id: SimpleNamespace(unique_id="fake"))
+    monkeypatch.setattr(flasher, "_open_session", lambda _probe, _frequency: session)
+    monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", Accepting)
+    monkeypatch.setattr("pyocd.flash.loader.FlashLoader", Accepting)
+
+
+def test_a_failed_bootloader_flash_keeps_the_serial_out_of_the_state_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    detect_ra4m1(monkeypatch)
+    fail_every_readback(monkeypatch)
+    state_file = tmp_path / "state.json"
+
+    async def check(app: FlasherApp, pilot: Pilot[None]) -> None:
+        await settle(app, pilot)
+        await type_text(pilot, "bootloader")
+        await pilot.press("enter", "enter")  # open the wizard, accept the bundled image
+        await type_text(pilot, "idu radar")
+        await pilot.press("enter", "enter")  # pick the device, keep the manufacturer
+        await type_text(pilot, SERIAL)
+        await pilot.press("enter", "y")
+        await settle(app, pilot)
+        # The failure is the read-back of the image that holds the serial, and it is saved.
+        assert [recent.ok for recent in app.recents] == [False]
+        assert "read-back mismatch" in app.recents[0].message
+        saved = state_file.read_text(encoding="utf-8")
+        assert "read-back mismatch" in saved
+        assert SERIAL not in saved
+        assert SERIAL.encode().hex() not in saved.lower()
+
+    run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+def test_bootloader_flow_asks_for_the_serial_only_with_a_device() -> None:
+    steps = flows.boot_flash_flow(Settings()).spec.steps
+
+    def keys(answers: dict[str, str]) -> list[str]:
+        return [step.key for step in steps(answers)]
+
+    assert keys({}) == ["image", "device"]
+    assert keys({"device": flows.KEEP_DEFAULT_DEVICE}) == ["image", "device"]
+    assert keys({"device": "IDU Radar"}) == ["image", "device", "manufacturer", "serial"]
+    custom = ["image", "device", "custom_name", "cmd_id", "reply_id", "manufacturer", "serial"]
+    assert keys({"device": flows.CUSTOM_DEVICE}) == custom
+
+
+def test_config_block_edit_flow_never_asks_for_the_serial() -> None:
+    steps = flows.boot_config_flow(Settings()).spec.steps
+    for device in ("IDU Radar", flows.CUSTOM_DEVICE):
+        assert "serial" not in [step.key for step in steps({"device": device})]
+
+
+def test_serial_step_starts_blank_and_validates_like_the_names() -> None:
+    settings = replace(Settings(), boot_device="IDU Radar")
+    step = flows.boot_flash_flow(settings).spec.steps({"device": "IDU Radar"})[-1]
+    assert isinstance(step, TextStep) and step.key == "serial"
+    assert step.default == ""
+    assert step.validate is not None
+    assert step.validate("", {}) is None
+    assert step.validate("rig 7", {}) is None  # off-scheme is allowed
+    for bad in ("x" * 33, "A7-000-IDÜ", " A7-000-IDU", "A7-000-IDU ", "A7,000-IDU"):
+        error = step.validate(bad, {})
+        assert error is not None and error.startswith("Invalid serial: ")
+
+
+def test_serial_is_carried_by_the_job_and_never_by_the_settings() -> None:
+    flow = flows.boot_flash_flow(Settings())
+    answers = {"device": "IDU Radar", "manufacturer": "Acme", "serial": "rig 7"}
+    settings, job = flow.resolve(answers)
+    assert isinstance(job, flows.BootFlashJob) and job.serial == "rig 7"
+    assert "rig 7" not in repr(settings)
+    assert not [name for name in Settings.__dataclass_fields__ if "serial" in name]
+    confirm = flows.summary(job)
+    assert confirm.actionable
+    assert dict(confirm.rows)["Serial"] == "rig 7  (not the standard form, like A7-1000-IDU)"
+
+    _settings, blank = flow.resolve({**answers, "serial": ""})
+    assert isinstance(blank, flows.BootFlashJob) and blank.serial is None
+    kept_text = "none (a serial already on the board is kept)"
+    assert dict(flows.summary(blank).rows)["Serial"] == kept_text
+    # A serial typed before stepping back to "keep bootloader default" has no block to go in.
+    _settings, kept = flow.resolve({"device": flows.KEEP_DEFAULT_DEVICE, "serial": SERIAL})
+    assert isinstance(kept, flows.BootFlashJob) and kept.serial is None
+    assert "Serial" not in dict(flows.summary(kept).rows)
 
 
 def test_bootloader_needs_a_detected_ra4m1() -> None:
