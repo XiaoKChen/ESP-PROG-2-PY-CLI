@@ -52,7 +52,7 @@ from .dfu_config import (
     DEVICE_NAMES,
     LAST_RELEASE_WITHOUT_SERIAL,
     MAX_CAN_ID,
-    MAX_STRING_LEN,
+    MAX_SERIAL_LEN,
     SERIAL_SCHEME_EXAMPLE,
     InvalidNameError,
     boot_ids_for_device,
@@ -98,8 +98,8 @@ def _can_id(text: str) -> int:
     return value
 
 
-def _serial_text(text: str) -> str:
-    """Check a CLI serial against the serial-record contract (free text; ``""`` = none)."""
+def _serial_arg(text: str) -> str:
+    """Return a --serial value or prompt answer after checking it (``""`` = none)."""
     try:
         validate_serial(text)
     except InvalidNameError as exc:
@@ -288,15 +288,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--serial",
-        type=_serial_text,
+        type=_serial_arg,
         default=None,
         metavar="TEXT",
         help="With --flash and a device (--product): this board's serial text (max "
-        f"{MAX_STRING_LEN} ASCII chars), e.g. {SERIAL_SCHEME_EXAMPLE}; another form only warns. "
-        "It is written as a separate unit serial record beside the DFU config block, which "
-        "stays unchanged. Only a C RA4M1 bootloader newer than "
+        f"{MAX_SERIAL_LEN} printable ASCII chars, no comma, no space at either end), e.g. "
+        f"{SERIAL_SCHEME_EXAMPLE}; another form only warns. It is written as a separate unit "
+        "serial record beside the DFU config block, which stays unchanged, and replaces a "
+        "serial already on the board. Only a C RA4M1 bootloader newer than "
         f"{LAST_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. Omit it, or pass an "
-        "empty one, to write no serial (interactive runs prompt).",
+        "empty one, to write no new serial: one already on the board is kept. --flash asks "
+        "for it only when the device was picked at its interactive prompt and --serial was "
+        "not given.",
     )
     p.add_argument(
         "--freq",
@@ -383,7 +386,7 @@ def _prompt_serial() -> str:
     except EOFError:  # Ctrl+Z / Ctrl+D: no serial, like a blank answer.
         raw = ""
     try:
-        return _serial_text(raw)
+        return _serial_arg(raw)
     except argparse.ArgumentTypeError as exc:
         print(f"Invalid serial: {exc}", file=sys.stderr)
         sys.exit(2)
