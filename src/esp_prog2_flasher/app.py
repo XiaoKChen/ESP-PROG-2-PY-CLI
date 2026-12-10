@@ -18,10 +18,12 @@ Invariants:  no flash, erase or provision starts before its wizard's confirm ret
              Flashing the RA4M1 needs a Detect that found a flashable RA4M1. A SOLO port is
              never guessed: the user picks or types it. No write starts while one runs.
              A unit serial reaches flasher (flash, flash_solo, provision_node) from the job
-             alone and is shown only in the session log (the typed one, flasher naming the
-             one already on the board, and the one a SOLO config read found): it is never
+             alone and is shown only where nothing is saved: in the session log (the typed
+             one, flasher naming the one already on the board, and the one a SOLO config
+             read found) and, for that read, in the status line while it lasts. It is never
              part of the Settings or the saved state, whose Recent runs hold the result
-             message and flasher's error text, neither of which carries a serial.
+             message and flasher's error text; neither carries a serial, and neither points
+             at the session log, which is gone when the app closes.
 Concurrency: flasher calls run in Textual thread workers (@work(thread=True)); results and
              progress reach the UI only via call_from_thread. Every write and serial read
              runs in the exclusive "flash" worker group, and no new one (nor a Detect) starts
@@ -509,7 +511,12 @@ class FlasherApp(App[None]):
         self._set_activity(_FLASH_GROUP, label)
         self._write_log(f"[b]{escape(label)}[/b] …")
 
-    def _job_done(self, ok: bool, message: str) -> None:
+    def _job_done(self, ok: bool, message: str, status: str | None = None) -> None:
+        """End the running job; ``message`` is logged and saved with its Recent run.
+
+        ``status`` replaces ``message`` in the status line only, for text that must not be
+        saved (a unit serial read off a board).
+        """
         self._clear_activity(_FLASH_GROUP)
         self._write_log(f"[{'green' if ok else 'red'}]{escape(message)}[/]")
         if self._job is not None:
@@ -525,7 +532,7 @@ class FlasherApp(App[None]):
             run_screen.finish()
             if self.screen is run_screen:
                 self.pop_screen()
-        self._post_status("ok" if ok else "err", message)
+        self._post_status("ok" if ok else "err", status or message)
         self._dashboard.rebuild()
 
     def _solo_config_read(self, node: flasher.NodeConfig) -> None:
@@ -540,12 +547,14 @@ class FlasherApp(App[None]):
                 f"Node config: {config.manufacturer} / {config.product}, "
                 f"host->boot=0x{config.boot_cmd_id:03X} boot->host=0x{config.boot_reply_id:03X}"
             )
-        # The serial itself goes to the log only: the message is saved with the Recent run.
-        self._log_unit_serial(node.serial)
-        serial = "in the log (/ l)" if node.serial else "none"
-        self._job_done(
-            True, f"{message}; {describe_read_profile(node.profile)}; unit serial: {serial}"
-        )
+        result = f"{message}; {describe_read_profile(node.profile)}; unit serial: "
+        if node.serial is None:
+            self._job_done(True, f"{result}none")
+            return
+        # The message is saved with the Recent run, so it only says that there is a serial.
+        # The log and the status line show the serial itself, quoted: it is the board's text.
+        self._write_log(f'Unit serial on the board: [b]"{escape(node.serial)}"[/b]')
+        self._job_done(True, f"{result}set", status=f'{result}"{node.serial}"')
 
     def _flash_running(self) -> bool:
         return any(w.group == _FLASH_GROUP and not w.is_finished for w in self.workers)

@@ -13,9 +13,11 @@ Covers:       mounting at 80x24 and 120x40 with every panel and every target's d
               --read-node-config; the SOLO unit serial (asked blank as the last step of the
               flash and provision wizards with the ESP32 example, on their confirm
               summaries, in the log and in the flasher.flash_solo / provision_node call,
-              never in Settings or the state file and never prefilled on the next run; a
-              config read naming the board's serial in the log only, its saved result just
-              saying where); the RA4M1 bootloader wizard with a known and a custom device;
+              never in Settings or the state file and never prefilled on the next run; the
+              confirm row noting what USB cuts off a serial over 31 characters; a config
+              read showing the board's serial, quoted, in the status line and the log, its
+              saved result just saying "set" and never the serial or a pointer to the log);
+              the RA4M1 bootloader wizard with a known and a custom device;
               its unit serial (asked after the manufacturer only with a device, validated,
               blank = none with the confirm row saying the board's is kept, on the confirm
               summary with an off-scheme note, in the log and in the flasher.flash call, never
@@ -586,10 +588,11 @@ def test_solo_wizards_write_the_typed_serial_and_never_keep_it(
     run_app(check, (240, 24), FlasherApp(state_path=state_file))
 
 
-def test_solo_read_config_names_the_unit_serial_in_the_log_and_never_saves_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("serial", [SOLO_SERIAL, "none"])
+def test_solo_read_config_shows_the_unit_serial_live_and_never_saves_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str
 ) -> None:
-    node = flasher.NodeConfig(None, None, SOLO_SERIAL)
+    node = flasher.NodeConfig(None, None, serial)
     monkeypatch.setattr(flasher, "read_node_config", lambda *_a, **_k: node)
     state_file = tmp_path / "state.json"
 
@@ -599,14 +602,44 @@ def test_solo_read_config_names_the_unit_serial_in_the_log_and_never_saves_it(
         await type_text(pilot, SOLO_PORT.lower())
         await pilot.press("enter")
         await settle(app, pilot)
-        # The result is saved with the Recent run, so it only says where the serial is.
-        assert app.recents[0].message.endswith("; unit serial: in the log (/ l)")
+        # The status line lasts seconds and is saved nowhere: it shows the serial, quoted.
+        assert status_text(app).endswith(f'; unit serial: "{serial}"')
+        # The result is saved with the Recent run, so it only says that there is one. It does
+        # not point at the session log either, which is gone when the app closes.
+        assert app.recents[0].message.endswith("; unit serial: set")
         saved = state_file.read_text(encoding="utf-8")
-        assert "unit serial: in the log" in saved
-        assert SOLO_SERIAL not in saved
-        assert f"Unit serial: {SOLO_SERIAL}" in await session_log(app, pilot)
+        assert "unit serial: set" in saved
+        assert serial not in saved
+        assert "in the log" not in saved
+        assert f'Unit serial on the board: "{serial}"' in await session_log(app, pilot)
 
     run_app(check, (240, 24), FlasherApp(state_path=state_file))
+
+
+@pytest.mark.parametrize(
+    ("length", "note"),
+    [
+        (31, ""),
+        (32, "  (USB will not show its last 1 character)"),
+    ],
+)
+def test_solo_confirm_notes_what_usb_cuts_off_a_long_serial(length: int, note: str) -> None:
+    product = "SOLO IDU Controller"
+    serial = "S3-001-IDU".ljust(length, "X")
+    off_scheme = "  (not the standard form, like S3-001-IDU)"
+    for flow in (
+        flows.solo_flash_flow(Settings(), product, PORTS),
+        flows.solo_provision_flow(Settings(), product, PORTS),
+    ):
+        _settings, job = flow.resolve({"port": SOLO_PORT, "serial": serial})
+        assert dict(flows.summary(job).rows)["Serial"] == f"{serial}{off_scheme}{note}"
+
+
+def test_ra4m1_confirm_has_no_usb_note_for_a_long_serial() -> None:
+    # The 31-character limit is the ESP32 updater's; the RA4M1 bootloader shows all 32.
+    answers = {"device": "IDU Radar", "manufacturer": "Acme", "serial": "A7-000-IDU".ljust(32, "X")}
+    _settings, job = flows.boot_flash_flow(Settings()).resolve(answers)
+    assert "USB" not in dict(flows.summary(job).rows)["Serial"]
 
 
 def test_solo_flows_ask_for_the_serial_last_and_carry_it_on_the_job_only() -> None:
