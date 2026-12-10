@@ -1,6 +1,6 @@
 # ESP-Prog-2 Flasher
 
-A `uv`-run Python **TUI/CLI** (v4.0.0) for flashing Normal Corporation's boards. A
+A `uv`-run Python **TUI/CLI** (v4.1.0) for flashing Normal Corporation's boards. A
 keyboard-driven dashboard (or headless flags) covers four jobs:
 
 ![ESP-Prog-2 Flasher dashboard: filter, "/" commands, SOLO flash wizard, run view](docs/images/tui-demo.gif)
@@ -34,7 +34,7 @@ keyboard-driven dashboard (or headless flags) covers four jobs:
    `firmware/esp-prog2.bin` to the probe's ESP32-S3 with **esptool**.
 
 Default target: **Renesas RA4M1 / R7FA4M1AB** (the MCU on an Arduino UNO R4 Minima).
-Default target firmware: bundled `hex/bootloader-uno_r4.hex` (the Embedded-CAN-Bootloaders CAN + DFU bootloader, release `c-cpp-ra4m1-v1.2.0`).
+Default target firmware: bundled `hex/bootloader-uno_r4.hex` (the Embedded-CAN-Bootloaders CAN + DFU bootloader, release `c-cpp-ra4m1-v1.3.0`).
 Default probe firmware: bundled `firmware/esp-prog2.bin` — a **custom esp-usb-bridge
 build** (SWD/CMSIS-DAP interface + mass storage disabled). The stock launchpad image is
 JTAG-mode with an MSC drive and does **not** work with pyOCD; see
@@ -366,13 +366,15 @@ prompt and the TUI on every target.
   so the unit serial the board held may be gone; rerun with --serial
   "B2-123-ODU" to write it back`.
 - **Who reports it.** Only firmware that knows the record: the C RA4M1
-  bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`,
-  and the ESP32 updater from releases after `c-cpp-esp32-v1.4.0`, which reports
-  it over CAN and as its USB serial number. An older one (the bundled
-  `c-cpp-ra4m1-v1.2.0` and the default `c-cpp-esp32-v1.4.0` bundle included)
-  ignores the record and keeps using the block's names and CAN IDs, so no
-  newer `--hex` or bundle is needed to write a serial; the log names who
-  reports it. On the ESP32-S3 that line (`The unit serial is reported by ESP32
+  bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`
+  (the bundled `c-cpp-ra4m1-v1.3.0` is the first), the Embassy RA4M1
+  bootloader from `embassy-ra4m1-v0.1.0-alpha.2`, and the ESP32 updater from
+  releases after `c-cpp-esp32-v1.4.0`, which reports it over CAN and as its
+  USB serial number. An older one (the default `c-cpp-esp32-v1.4.0` bundle
+  included) ignores the record and keeps using the block's names and CAN
+  IDs, so a serial can be written before the firmware that reports it is
+  flashed; the log names who reports it. On the ESP32-S3 that line
+  (`The unit serial is reported by ESP32
   updaters newer than c-cpp-esp32-v1.4.0; older ones ignore it.`) comes first,
   before the board is touched.
 - **31 characters over USB on the ESP32.** The ESP32 updater's USB serial

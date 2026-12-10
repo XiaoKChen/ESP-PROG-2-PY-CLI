@@ -2506,10 +2506,10 @@ def test_read_node_config_decodes_the_unit_serial_in_the_same_read(
     assert [call[6] for call in fake.calls] == ["read-flash", "read-flash", "chip-id"]
 
 
-# Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in
+# Pins release c-cpp-ra4m1-v1.3.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in
 # address order, so it holds whatever line endings the .hex file is checked out with.
-BOOTLOADER_SEGMENTS = [(0x0, 0x3B84), (0x01010018, 0x01010034)]
-BOOTLOADER_DATA_SHA256 = "259635d457aa202bebc5a1237137c187f72ffe3ee23aa47716a80030ff5434fb"
+BOOTLOADER_SEGMENTS = [(0x0, 0x3C8C), (0x01010018, 0x01010034)]
+BOOTLOADER_DATA_SHA256 = "168db232c40d00485c0722f7a9a0b866c82e23a7178ba71498fdbab78b207ea9"
 
 
 def test_default_bootloader_hex_resolves_to_bundled_file() -> None:
