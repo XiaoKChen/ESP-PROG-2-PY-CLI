@@ -377,18 +377,20 @@ def _expected_record(
 
 
 def test_serial_record_golden_vector() -> None:
-    # Laid out by hand from the record contract; only the CRC is computed.
-    body = bytes.fromhex(
+    # Every byte is a literal, the CRC included: the same 44 bytes as k_golden_record in the
+    # bootloader's tests/test_serial_record.c, so neither side can drift without failing.
+    expected = bytes.fromhex(
         "a1715edf"  # magic 0xDF5E71A1, little-endian
         + "01"  # version
         + "0a"  # serial_len 10
         + "ffff"  # reserved
         + ("41372d3030302d494455" + "ff" * 22)  # "A7-000-IDU" + pad
+        + "31b31fe1"  # crc32 0xE11FB331, little-endian
     )
-    expected = body + struct.pack("<I", zlib.crc32(body))
     assert len(expected) == SERIAL_RECORD_SIZE == 44
     assert build_serial_record("A7-000-IDU") == expected
-    assert expected == _expected_record(b"A7-000-IDU")
+    assert parse_serial_record(expected) == "A7-000-IDU"
+    assert _expected_record(b"A7-000-IDU") == expected  # the helper the other tests use
 
 
 def test_serial_record_layout_invariants() -> None:
