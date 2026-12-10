@@ -8,7 +8,13 @@ Covers:       --version printing the package version and exiting 0; --provision-
               exiting 2 with one line on stderr and no traceback; --app-address without
               --flash-app exiting 2 before any flash or detect; every --flash-solo board key
               (odu, idu, interaction) flashing its SOLO preset with --bundle, --app and
-              --migrate-stock passed through, and an unknown board exiting 2.
+              --migrate-stock passed through, and an unknown board exiting 2; --serial
+              reaching flasher.flash with --flash and a device, its off-scheme warning (still
+              flashing), an empty one meaning none, and its refusals (exit 2, nothing flashed):
+              without --flash, with a node flag or --flash-solo, with no device, and as
+              invalid text; the bundled bootloader taking a serial; the interactive serial
+              prompt after a picked device, and no prompt after "keep bootloader default",
+              with --product or with --serial.
 Not covered:  argument parsing as a whole; esptool runs (tests/test_flasher.py).
 See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.py
 """
@@ -16,6 +22,8 @@ See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.
 from __future__ import annotations
 
 import argparse
+import builtins
+import io
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,7 +32,7 @@ import pytest
 
 from esp_prog2_flasher import __version__, cli, flasher
 from esp_prog2_flasher.board_profile import SOLO_PROFILES
-from esp_prog2_flasher.dfu_config import DEFAULT_MANUFACTURER, DfuConfig
+from esp_prog2_flasher.dfu_config import DEFAULT_MANUFACTURER, DEVICE_NAMES, DfuConfig
 
 
 def test_version_prints_the_package_version_and_exits_0(
@@ -190,6 +198,200 @@ def test_flash_solo_board_choice_flashes_its_preset(
     assert profile == SOLO_PROFILES[product]
     assert (port, bundle_dir) == ("COM9", tmp_path)
     assert (kwargs["app"], kwargs["migrate_stock"]) == (app, True)
+
+
+SERIAL = "A7-1000-IDU"
+
+
+def _fail_if_called(*_a: object, **_k: object) -> None:
+    raise AssertionError("hardware call reached")
+
+
+def _run_flash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    argv: list[str],
+    answers: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Run ``--flash --hex <an image> argv``; return flasher.flash's kwargs per call.
+
+    ``answers`` makes stdin a terminal whose prompts are answered in order (one too many
+    prompts fails the test); without it stdin is not a terminal and a prompt fails the test.
+    """
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(flasher, "flash", lambda *_a, **kw: calls.append(kw))
+    stdin = io.StringIO()
+    monkeypatch.setattr(stdin, "isatty", lambda: answers is not None)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    pending = iter(answers or [])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(pending))
+    image = tmp_path / "bootloader.hex"
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", "--flash", "--hex", str(image), *argv])
+    cli.main()
+    assert list(pending) == []
+    return calls
+
+
+def test_flash_passes_a_serial_in_the_standard_form_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", "--serial", SERIAL])
+    assert [call["serial"] for call in calls] == [SERIAL]
+    assert calls[0]["product"] == "IDU Controller"
+    assert capsys.readouterr().err == ""
+
+
+def test_flash_warns_about_an_off_scheme_serial_and_still_flashes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", "--serial", "rig 7"])
+    assert [call["serial"] for call in calls] == ["rig 7"]
+    assert capsys.readouterr().err == (
+        "Warning: serial 'rig 7' is not in the standard form (like A7-1000-IDU); "
+        "writing it as given.\n"
+    )
+
+
+@pytest.mark.parametrize("argv", [[], ["--serial", ""]], ids=["no-serial", "empty-serial"])
+def test_flash_without_a_serial_passes_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", *argv])
+    assert [call["serial"] for call in calls] == [None]
+
+
+def test_an_empty_serial_needs_no_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--serial", ""])
+    assert [(call["product"], call["serial"]) for call in calls] == [(None, None)]
+
+
+@pytest.mark.parametrize("mode", [[], ["--detect"], ["--flash-app", "app.bin"]])
+def test_serial_without_flash_exits_2_before_touching_hardware(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: list[str]
+) -> None:
+    for name in ("flash", "detect", "flash_app"):
+        monkeypatch.setattr(flasher, name, _fail_if_called)
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *mode, "--serial", SERIAL])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == "--serial only applies with --flash.\n"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        ["--provision-node", "--product", "IDU Radar"],
+        ["--read-node-config"],
+        ["--flash-solo", "odu"],
+        ["--flash", "--provision-node", "--product", "IDU Radar"],
+    ],
+    ids=["provision-node", "read-node-config", "flash-solo", "flash-and-provision-node"],
+)
+def test_serial_with_an_esp32_flag_exits_2_before_touching_the_board(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: list[str]
+) -> None:
+    for name in ("flash", "provision_node", "read_node_config", "flash_solo", "fetch_solo_bundle"):
+        monkeypatch.setattr(flasher, name, _fail_if_called)
+    argv = [*mode, "--port", "COM9", "--serial", SERIAL]
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == (
+        "--serial is only written by --flash (RA4M1) for now: writing the unit serial "
+        "record to an ESP32-S3 board's cancfg partition is not supported yet.\n"
+    )
+
+
+def test_serial_without_a_device_exits_2_and_flashes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, ["--serial", SERIAL])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == (
+        "--serial requires a device (--product): the serial is only written together "
+        "with the config block, and no block is written without a device.\n"
+    )
+
+
+@pytest.mark.parametrize("bad", ["x" * 33, "A7-000-IDÜ"], ids=["too-long", "non-ascii"])
+def test_an_invalid_serial_is_an_argument_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", "--serial", bad])
+    assert exc.value.code == 2
+    assert "argument --serial: serial must be" in capsys.readouterr().err
+
+
+def test_serial_goes_with_the_bundled_bootloader_too(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An older bootloader ignores the serial record, so no --hex is needed to write one.
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(flasher, "flash", lambda *a, **kw: calls.append((a, kw)))
+    argv = ["--flash", "--product", "IDU Controller", "--serial", SERIAL]
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
+    cli.main()
+    assert len(calls) == 1
+    (hex_path,), kwargs = calls[0]
+    assert hex_path == flasher.find_default_hex()
+    assert kwargs["serial"] == SERIAL
+    assert capsys.readouterr().err == ""
+
+
+def test_a_device_picked_at_the_prompt_is_asked_for_its_serial_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Manufacturer (blank = default), device 1, then the serial.
+    calls = _run_flash(monkeypatch, tmp_path, [], answers=["", "1", f" {SERIAL} "])
+    assert [(call["product"], call["serial"]) for call in calls] == [(DEVICE_NAMES[0], SERIAL)]
+
+
+def test_a_blank_answer_to_the_serial_prompt_means_no_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, [], answers=["", "1", ""])
+    assert [(call["product"], call["serial"]) for call in calls] == [(DEVICE_NAMES[0], None)]
+
+
+def test_keeping_the_bootloader_default_asks_for_no_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Manufacturer, then a blank device choice: nothing more may be asked.
+    calls = _run_flash(monkeypatch, tmp_path, [], answers=["", ""])
+    assert [(call["product"], call["serial"]) for call in calls] == [(None, None)]
+
+
+@pytest.mark.parametrize(
+    ("argv", "answers", "serial"),
+    [
+        (["--product", "IDU Controller"], [], None),
+        (["--serial", SERIAL], ["", "1"], SERIAL),
+        (["--serial", ""], ["", "1"], None),
+    ],
+    ids=["product-given", "serial-given", "empty-serial-given"],
+)
+def test_the_serial_prompt_is_skipped_when_the_device_or_the_serial_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    argv: list[str],
+    answers: list[str],
+    serial: str | None,
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, argv, answers=answers)
+    assert [call["serial"] for call in calls] == [serial]
+
+
+def test_an_invalid_answer_to_the_serial_prompt_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, [], answers=["", "1", "x" * 33])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.startswith("Invalid serial: serial must be at most 32")
 
 
 def test_flash_solo_rejects_an_unknown_board(capsys: pytest.CaptureFixture[str]) -> None:
