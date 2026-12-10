@@ -451,6 +451,26 @@ def test_invalid_or_empty_serial_record_decodes_to_none(data: bytes) -> None:
     assert parse_serial_record(data) is None
 
 
+@pytest.mark.parametrize(
+    "byte",
+    [0x1B, 0x0D, 0x0A, 0x00, 0x7F, 0x80],
+    ids=["esc", "cr", "lf", "nul", "del", "non-ascii"],
+)
+@pytest.mark.parametrize("index", [0, 5, 9], ids=["first", "middle", "last"])
+def test_a_serial_record_with_a_nonprintable_byte_decodes_to_none(byte: int, index: int) -> None:
+    # The CRC is valid, so only the byte itself can be what refuses the record: this text
+    # reaches logs and terminals.
+    serial = bytearray(b"A7-000-IDU")
+    serial[index] = byte
+    assert parse_serial_record(_expected_record(bytes(serial))) is None
+
+
+@pytest.mark.parametrize("serial", [" A7-000-IDU", "A7-000-IDU ", "A7,000-IDU", " ", "~"])
+def test_a_printable_serial_record_decodes_even_when_it_could_not_be_written(serial: str) -> None:
+    # The parser reads what is on a board; only validate_serial judges what may be written.
+    assert parse_serial_record(_expected_record(serial.encode())) == serial
+
+
 def test_serial_record_rejects_an_empty_serial() -> None:
     # No serial means no record: that is the caller's case, not an encoding.
     with pytest.raises(InvalidNameError, match="serial"):

@@ -30,11 +30,13 @@ Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS
              IDs, CRC over the first 72 bytes at 0x48). The unit serial record (layout, magic,
              version, CRC, offset) is frozen the same way and never changes the block: a serial
              adds bytes after it, and no serial leaves today's 80 bytes. The naming scheme
-             is advice, never enforced.
+             is advice, never enforced. validate_serial is the one rule for a serial this
+             tool writes; it is narrower than what parse_serial_record reads back (any
+             printable ASCII), and neither is part of the frozen contract.
 Errors:      raises DfuConfigError subclasses: InvalidNameError for a bad name or serial,
              InvalidCanIdError for an out-of-range or half-specified CAN ID pair.
              parse_config_block and parse_serial_record never raise: an invalid block or
-             record decodes to None.
+             record decodes to None, as does a record whose serial is not printable ASCII.
 Depends on:  the standard library only.
 See also:    tests/test_dfu_config.py, flasher.py
 
@@ -411,9 +413,12 @@ def parse_serial_record(data: bytes) -> str | None:
     """Decode a unit serial record read from a device, or ``None`` when it holds no serial.
 
     The record is valid only when the magic matches, the version is 1, the serial
-    length is <= 32 and the CRC32 matches. ``None`` means no record (e.g. erased
-    flash), a corrupt one, or a valid one with serial_len 0. Bytes past
-    ``SERIAL_RECORD_SIZE`` are ignored.
+    length is <= 32, the CRC32 matches and every serial byte is printable ASCII
+    (0x20..0x7E). ``None`` means no record (e.g. erased flash), a corrupt one, or a
+    valid one with serial_len 0. Bytes past ``SERIAL_RECORD_SIZE`` are ignored.
+
+    The spaces and comma that ``validate_serial`` refuses still decode: this reads
+    what is on a board, it does not judge what may be written.
     """
     if len(data) < SERIAL_RECORD_SIZE:
         return None
@@ -427,9 +432,12 @@ def parse_serial_record(data: bytes) -> str | None:
         return None
     if serial_len == 0:
         return None
-    # Like the names: the CRC authenticates the bytes, so replace rather than reject.
     serial = data[_SERIAL_HEADER_SIZE : _SERIAL_HEADER_SIZE + serial_len]
-    return serial.decode("ascii", "replace")
+    # Unlike the names, reject rather than replace: the encoder never emits such a byte, and
+    # this text reaches logs and terminals, where a control character must not.
+    if any(byte < _MIN_ASCII or byte > _MAX_ASCII for byte in serial):
+        return None
+    return serial.decode("ascii")
 
 
 def build_config_image(
