@@ -56,7 +56,8 @@ from ..dfu_config import (
     DEVICE_NAMES,
     ESP32_SERIAL_SCHEME_EXAMPLE,
     MAX_CAN_ID,
-    SERIAL_SCHEME_EXAMPLE,
+    NODE_USB_SERIAL_MAX_LEN,
+    RA4M1_SERIAL_SCHEME_EXAMPLE,
     InvalidNameError,
     boot_ids_for_device,
     serial_follows_scheme,
@@ -330,7 +331,7 @@ def _device_steps(settings: Settings, answers: Answers) -> list[Step]:
     return steps
 
 
-def _serial_step(example: str = SERIAL_SCHEME_EXAMPLE) -> TextStep:
+def _serial_step(example: str) -> TextStep:
     # No default: a serial is unique per board, so the last flash's must never be offered.
     return TextStep(
         "serial",
@@ -343,7 +344,7 @@ def _serial_step(example: str = SERIAL_SCHEME_EXAMPLE) -> TextStep:
 def _serial_steps(answers: Answers) -> list[Step]:
     if answers.get("device") in (None, KEEP_DEFAULT_DEVICE):
         return []
-    return [_serial_step()]
+    return [_serial_step(RA4M1_SERIAL_SCHEME_EXAMPLE)]
 
 
 def _port_steps(
@@ -769,16 +770,25 @@ def _solo_config_rows(
         ("CAN IDs", can_ids_text(*profile.boot_ids)),
         ("Profile", describe_profile_record(record)),
         ("Record", record_label),
-        ("Serial", _serial_text(serial, ESP32_SERIAL_SCHEME_EXAMPLE)),
+        ("Serial", _solo_serial_text(serial)),
     ]
 
 
-def _serial_text(serial: str | None, example: str = SERIAL_SCHEME_EXAMPLE) -> str:
+def _serial_text(serial: str | None, example: str) -> str:
     if not serial:
         return "none (a serial already on the board is kept)"
     if serial_follows_scheme(serial):
         return serial
     return f"{serial}  (not the standard form, like {example})"
+
+
+def _solo_serial_text(serial: str | None) -> str:
+    """The Serial row of a SOLO job, noting what the updater's USB serial number cuts off."""
+    text = _serial_text(serial, ESP32_SERIAL_SCHEME_EXAMPLE)
+    cut = len(serial or "") - NODE_USB_SERIAL_MAX_LEN
+    if cut <= 0:
+        return text
+    return f"{text}  (USB will not show its last {cut} character{'s' if cut > 1 else ''})"
 
 
 def _migration_range() -> str:
@@ -813,7 +823,7 @@ def summary(job: Job) -> Confirm:
                     ("Manufacturer", job.manufacturer or ""),
                     ("Product", job.product),
                     ("CAN IDs", can_ids_text(job.boot_cmd_id, job.boot_reply_id)),
-                    ("Serial", _serial_text(job.serial)),
+                    ("Serial", _serial_text(job.serial, RA4M1_SERIAL_SCHEME_EXAMPLE)),
                 ]
             return Confirm("Flash the RA4M1 bootloader", tuple(rows), "Flash")
         case AppFlashJob():

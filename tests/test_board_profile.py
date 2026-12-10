@@ -8,7 +8,8 @@ SOLO_PROFILES.
 Covers:       encode_profile_record (v1 and v2), parse_profile_record, profile_record_version,
               describe_read_profile, build_cancfg_image (v2 block at 0x00, record at 0x50,
               0xFF to 4 KB; a unit serial record laid out at 0x100 as given, every other
-              byte unchanged, and the profile record ending below it in both versions),
+              byte unchanged, one of the wrong size refused, and the profile record ending
+              below it in both versions),
               BoardProfile (flash size, CAN ID pair, unknown product, the record per
               version), SOLO_PROFILES, LAYOUT_FLASH_SIZES.
 Not covered:  which record version a bundle takes and writing the image to a board
@@ -49,6 +50,7 @@ from esp_prog2_flasher.dfu_config import (
     DEFAULT_MANUFACTURER,
     SERIAL_RECORD_OFFSET,
     SERIAL_RECORD_SIZE,
+    DfuConfigError,
     build_serial_record,
     parse_config_block,
 )
@@ -255,7 +257,15 @@ def test_cancfg_image_places_a_serial_record_at_0x100_and_changes_nothing_else(
     assert image[:SERIAL_RECORD_OFFSET] == plain[:SERIAL_RECORD_OFFSET]
     assert image[SERIAL_RECORD_OFFSET:record_end] == serial_record
     assert image[record_end:] == plain[record_end:]
-    assert build_cancfg_image(block, record, version, b"") == plain
+    assert build_cancfg_image(block, record, version, None) == plain
+
+
+@pytest.mark.parametrize("size", [0, SERIAL_RECORD_SIZE - 1, SERIAL_RECORD_SIZE + 1])
+def test_cancfg_image_refuses_a_serial_record_of_the_wrong_size(size: int) -> None:
+    profile = SOLO_PROFILES["SOLO ODU Controller"]
+    block = profile.config_block(DEFAULT_MANUFACTURER)
+    with pytest.raises(DfuConfigError, match=f"record is 44 bytes, got {size}"):
+        build_cancfg_image(block, profile.record, 2, b"\xff" * size)
 
 
 def test_solo_profiles_match_frozen_table() -> None:

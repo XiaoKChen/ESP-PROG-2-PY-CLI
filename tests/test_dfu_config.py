@@ -9,7 +9,8 @@ partition in a synthetic ESP-IDF partition table.
 Covers:       the 80-byte block layout and CRC, name and CAN ID validation errors, unset-ID
               encoding, the DEVICE_CAN_IDS / DEVICE_NAMES / boot_ids_for_device contract,
               parse_config_block (round-trips, v1 acceptance, bad magic/version/length/CRC,
-              erased flash, per-ID fallback for out-of-range IDs), the 44-byte unit serial
+              erased flash, per-ID fallback for out-of-range IDs, a control or non-ASCII
+              name byte under a valid CRC decoding to "?"), the 44-byte unit serial
               record (a golden vector pinned as literal bytes, the firmware's own, layout,
               round-trips up to a 32-character serial, the serial rule: too long, not
               printable ASCII, a space at either end, spaces only, a comma; an empty serial
@@ -17,7 +18,9 @@ Covers:       the 80-byte block layout and CRC, name and CAN ID validation error
               magic/version/length/CRC, serial_len 0, a short read and a control or non-ASCII
               byte under a valid CRC, while still reading a comma or an outer space),
               build_config_image and with_serial_record (block, 0xFF gap, record at 0x100; the
-              unchanged 80-byte block without a serial), serial_follows_scheme, the RA4M1
+              unchanged 80-byte block without a serial; with_serial_record refusing bytes
+              below the record that run past 0x100 and a record that is not 44 bytes),
+              serial_follows_scheme, the RA4M1
               and ESP32 example serials (valid and in the scheme), and
               flasher.parse_partition_table / cancfg_offset_from_table.
 Not covered:  programming the block to hardware, the RA4M1 data-flash read-back, and the
@@ -45,13 +48,14 @@ from esp_prog2_flasher.dfu_config import (
     MAX_CAN_ID,
     MAX_SERIAL_LEN,
     MAX_STRING_LEN,
+    RA4M1_SERIAL_SCHEME_EXAMPLE,
     SERIAL_RECORD_MAGIC,
     SERIAL_RECORD_OFFSET,
     SERIAL_RECORD_SIZE,
     SERIAL_RECORD_VERSION,
-    SERIAL_SCHEME_EXAMPLE,
     UNSET_CAN_ID,
     DfuConfig,
+    DfuConfigError,
     InvalidCanIdError,
     InvalidNameError,
     boot_ids_for_device,
@@ -370,6 +374,27 @@ def test_v1_block_keeps_names_and_uses_default_ids() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "byte", [0x1B, 0x0D, 0x0A, 0x07, 0x00, 0x7F, 0x80, 0xFF], ids=lambda byte: f"0x{byte:02X}"
+)
+def test_a_name_byte_outside_printable_ascii_decodes_to_a_question_mark(byte: int) -> None:
+    # The firmware accepts any name bytes under a valid CRC, and the names are printed:
+    # an escape, a line break or a bell must never reach the terminal or the saved state.
+    body = struct.pack("<IBBBB", 0xDF0C0FDF, 2, 4, 8, 0xFF)
+    body += bytes([0x41, byte, 0x6D, 0x65]) + b"\xff" * 28
+    body += b"Widget" + bytes([byte, byte]) + b"\xff" * 24
+    body += struct.pack("<HH", 0x700, 0x711)
+    assert parse_config_block(_reseal(body)) == DfuConfig("A?me", "Widget??", 0x700, 0x711)
+
+
+def test_printable_name_bytes_decode_unchanged() -> None:
+    printable = bytes(range(0x20, 0x7F))
+    for start in range(0, len(printable), MAX_STRING_LEN):
+        name = printable[start : start + MAX_STRING_LEN].decode("ascii")
+        config = parse_config_block(build_config_block(name, name))
+        assert config is not None and (config.manufacturer, config.product) == (name, name)
+
+
 # --- unit serial record ---------------------------------------------------------
 
 
@@ -547,7 +572,7 @@ def test_config_image_is_the_block_a_gap_and_the_record_at_0x100() -> None:
     assert parse_serial_record(image[SERIAL_RECORD_OFFSET:]) == "A7-000-IDU"
 
 
-def test_with_serial_record_lays_a_record_out_as_read_without_checking_it() -> None:
+def test_with_serial_record_lays_a_record_out_as_read_checking_only_its_size() -> None:
     block = build_config_block("Acme", "Widget-1", 0x700, 0x701)
     # A record this tool would not write (a comma, reserved bytes of zero) is kept as it is.
     record = _reseal(struct.pack("<IBBH", 0xDF5E71A1, 1, 6, 0) + b"rig, 7" + b"\xff" * 26)
@@ -557,6 +582,21 @@ def test_with_serial_record_lays_a_record_out_as_read_without_checking_it() -> N
     assert build_config_image("Acme", "Widget-1", 0x700, 0x701, "A7-000-IDU") == (
         with_serial_record(block, build_serial_record("A7-000-IDU"))
     )
+
+
+def test_with_serial_record_refuses_bytes_that_run_past_the_record_offset() -> None:
+    record = build_serial_record("A7-000-IDU")
+    at_the_offset = b"\xff" * SERIAL_RECORD_OFFSET
+    assert with_serial_record(at_the_offset, record) == at_the_offset + record  # no gap left
+    with pytest.raises(DfuConfigError, match="must fit in 256, got 257"):
+        with_serial_record(at_the_offset + b"\xff", record)
+
+
+@pytest.mark.parametrize("size", [0, SERIAL_RECORD_SIZE - 1, SERIAL_RECORD_SIZE + 1])
+def test_with_serial_record_refuses_a_record_of_the_wrong_size(size: int) -> None:
+    block = build_config_block("Acme", "Widget-1")
+    with pytest.raises(DfuConfigError, match=f"record is 44 bytes, got {size}"):
+        with_serial_record(block, b"\xff" * size)
 
 
 @pytest.mark.parametrize("serial", [None, ""])
@@ -581,7 +621,7 @@ def test_serial_in_the_unit_naming_scheme(serial: str) -> None:
     assert serial_follows_scheme(serial)
 
 
-@pytest.mark.parametrize("example", [SERIAL_SCHEME_EXAMPLE, ESP32_SERIAL_SCHEME_EXAMPLE])
+@pytest.mark.parametrize("example", [RA4M1_SERIAL_SCHEME_EXAMPLE, ESP32_SERIAL_SCHEME_EXAMPLE])
 def test_the_example_serials_are_valid_and_in_the_scheme(example: str) -> None:
     validate_serial(example)
     assert serial_follows_scheme(example)

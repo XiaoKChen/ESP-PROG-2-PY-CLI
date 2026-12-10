@@ -21,9 +21,12 @@ Invariants:  the node flags and --flash-solo never auto-detect a port — auto-d
              them and exits 2. --serial is written only by --flash, --provision-node and
              --flash-solo, together with the config block, so it is rejected without one of
              them, with --read-node-config (which only reads), with a flag that runs instead
-             of them (_RUN_INSTEAD_OF_A_WRITE), and when no device is selected. The three
-             share one rule (_resolve_serial). The unit naming scheme only warns: an
-             off-scheme serial is still written.
+             of them (_RUN_INSTEAD_OF_A_CONFIG_WRITER), and when no device is selected. The
+             three share one rule (_resolve_serial). Which of the three runs when several are
+             given is decided in one place (_config_writer), for main() and for that
+             refusal alike. The unit naming scheme only warns: an off-scheme serial is still
+             written. A unit serial read off a board is printed in double quotes, so one
+             reading "none" cannot pass for an absent one.
 Errors:      invalid or conflicting arguments exit with code 2, as do --app-address
              without --flash-app, an empty --flash-app image, and an image or address outside the
              bootloader's app range; a failed flash, download, bundle
@@ -41,7 +44,7 @@ import logging
 import sys
 import tempfile
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from . import __version__, flasher
 from .board_profile import SOLO_PROFILES, describe_read_profile
@@ -56,7 +59,8 @@ from .dfu_config import (
     LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
     MAX_CAN_ID,
     MAX_SERIAL_LEN,
-    SERIAL_SCHEME_EXAMPLE,
+    NODE_USB_SERIAL_MAX_LEN,
+    RA4M1_SERIAL_SCHEME_EXAMPLE,
     InvalidNameError,
     boot_ids_for_device,
     serial_follows_scheme,
@@ -76,10 +80,14 @@ SOLO_BOARDS: Final[dict[str, str]] = {
 # argparse neither type-converts nor choice-checks it.
 _ASK_FOR_BOARD: Final = object()
 DOWNLOAD_MODE_LABEL: Final[str] = "ESP32-S3 download mode — ESP-Prog-2 or a SOLO board"
-# The args main() acts on before --flash, --provision-node and --flash-solo, in its order:
-# each runs and returns, so one of those given with it never runs. The flag is the name with
-# "--" and dashes.
-_RUN_INSTEAD_OF_A_WRITE: Final[tuple[str, ...]] = (
+# The commands that write a config block, and with it a unit serial, as argparse dests. Given
+# together, the first one here is the one that runs.
+ConfigWriter = Literal["flash_solo", "provision_node", "flash"]
+_CONFIG_WRITERS: Final[tuple[ConfigWriter, ...]] = ("flash_solo", "provision_node", "flash")
+# The args main() acts on before any config writer, in its order: each runs and returns, so a
+# config writer given with it never runs. Some of them write too (an app, the PSoC 6, the
+# probe), but never a config block or a serial.
+_RUN_INSTEAD_OF_A_CONFIG_WRITER: Final[tuple[str, ...]] = (
     "list",
     "detect",
     "update_probe_fw",
@@ -100,6 +108,23 @@ def _can_id(text: str) -> int:
     if not 0 <= value <= MAX_CAN_ID:
         raise argparse.ArgumentTypeError(f"CAN ID must be 0x000..0x{MAX_CAN_ID:03X}, got {text!r}")
     return value
+
+
+def _flag(dest: str) -> str:
+    """The command-line flag of an argparse dest: ``flash_solo`` -> ``--flash-solo``."""
+    return f"--{dest.replace('_', '-')}"
+
+
+def _config_writer(args: argparse.Namespace) -> ConfigWriter | None:
+    """The config-writing command main() runs for ``args``, or ``None`` when none is given.
+
+    The single place that orders them: main() dispatches on it and the --serial refusal
+    names it, so the two cannot disagree.
+    """
+    # --flash-solo holds a board key or _ASK_FOR_BOARD when given; the other two are flags.
+    return next(
+        (name for name in _CONFIG_WRITERS if getattr(args, name) not in (None, False)), None
+    )
 
 
 def _serial_arg(text: str) -> str:
@@ -301,13 +326,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="TEXT",
         help="With --flash and a device (--product), --provision-node or --flash-solo: this "
         f"board's serial text (max {MAX_SERIAL_LEN} printable ASCII chars, no comma, no space "
-        f"at either end), e.g. {SERIAL_SCHEME_EXAMPLE} (RA4M1) or {ESP32_SERIAL_SCHEME_EXAMPLE} "
+        f"at either end), e.g. {RA4M1_SERIAL_SCHEME_EXAMPLE} (RA4M1) or "
+        f"{ESP32_SERIAL_SCHEME_EXAMPLE} "
         "(ESP32-S3); another form only warns. It is written as a separate unit serial record "
         "beside the DFU config block, which stays unchanged, and replaces a serial already on "
         "the board. Only a C RA4M1 bootloader newer than "
         f"{LAST_RA4M1_RELEASE_WITHOUT_SERIAL} or an ESP32 updater newer than "
         f"{LAST_ESP32_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. An ESP32 "
-        f"updater's USB serial number carries only its first {flasher.NODE_USB_SERIAL_MAX_LEN} "
+        f"updater's USB serial number carries only its first {NODE_USB_SERIAL_MAX_LEN} "
         "characters. Omit it, or pass an empty one, to write no new serial: one already on "
         "the board is kept. Without --serial, --flash asks for it only when the device was "
         "picked at its interactive prompt, and --flash-solo only when the board was.",
@@ -346,33 +372,27 @@ def _exit_if_serial_misplaced(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    # The one main() runs when several are given.
-    if args.flash_solo is not None:
-        writer = "--flash-solo"
-    elif args.provision_node:
-        writer = "--provision-node"
-    elif args.flash:
-        writer = "--flash"
-    else:
+    writer = _config_writer(args)
+    if writer is None:
         print(
             "--serial only applies with --flash, --provision-node or --flash-solo.",
             file=sys.stderr,
         )
         sys.exit(2)
-    run_instead = next((name for name in _RUN_INSTEAD_OF_A_WRITE if getattr(args, name)), None)
+    run_instead = next(
+        (name for name in _RUN_INSTEAD_OF_A_CONFIG_WRITER if getattr(args, name)), None
+    )
     if run_instead is not None:
-        flag = f"--{run_instead.replace('_', '-')}"
         print(
-            f"--serial would not be written: {flag} runs instead of {writer} when both are "
-            f"given. Run {writer} and --serial without {flag}.",
+            f"--serial would not be written: {_flag(run_instead)} runs instead of "
+            f"{_flag(writer)} when both are given. Run {_flag(writer)} and --serial without "
+            f"{_flag(run_instead)}.",
             file=sys.stderr,
         )
         sys.exit(2)
 
 
-def _resolve_serial(
-    serial: str | None, product: str | None, ask: bool, example: str = SERIAL_SCHEME_EXAMPLE
-) -> str | None:
+def _resolve_serial(serial: str | None, product: str | None, ask: bool, example: str) -> str | None:
     """Resolve the unit serial of a config write: prompt when ``ask``, then gate and warn.
 
     The one rule for --flash, --provision-node and --flash-solo; ``example`` is the
@@ -539,7 +559,8 @@ def _read_node_config(port: str) -> None:
             f"boot->host=0x{config.boot_reply_id:03X}"
         )
     print(f"Board profile: {describe_read_profile(node.profile)}")
-    print(f"Unit serial: {node.serial or 'none'}")
+    # Device text goes in quotes: a serial reading "none" must not pass for an absent one.
+    print("Unit serial: none" if node.serial is None else f'Unit serial: "{node.serial}"')
 
 
 def _probe_port_or_exit() -> str:
@@ -761,7 +782,8 @@ def main() -> None:
             sys.exit(1)
         return
 
-    if args.provision_node or args.read_node_config or args.flash_solo is not None:
+    writer = _config_writer(args)
+    if writer in ("flash_solo", "provision_node") or args.read_node_config:
         if not args.port:
             print(
                 "--provision-node/--read-node-config/--flash-solo require --port (the board's "
@@ -770,15 +792,15 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        if args.flash_solo is not None:
+        if writer == "flash_solo":
             _flash_solo(args)
-        elif args.provision_node:
+        elif writer == "provision_node":
             _provision_node(args)
         else:
             _read_node_config(args.port)
         return
 
-    if args.flash:
+    if writer == "flash":
         hex_path = args.hex or flasher.find_default_hex()
         if hex_path is None:
             print("No firmware specified and no bundled hex found.", file=sys.stderr)
@@ -789,7 +811,9 @@ def main() -> None:
         )
         # A device that was not given as --product was picked at the prompt just above.
         picked_at_prompt = args.product is None and product is not None
-        unit_serial = _resolve_serial(args.serial, product, ask=picked_at_prompt)
+        unit_serial = _resolve_serial(
+            args.serial, product, ask=picked_at_prompt, example=RA4M1_SERIAL_SCHEME_EXAMPLE
+        )
         try:
             flasher.flash(
                 hex_path,

@@ -22,7 +22,9 @@ Covers:       --version printing the package version and exiting 0; --provision-
               (none or empty meaning none, the same off-scheme warning with the ESP32
               example, never a prompt with --provision-node, a prompt with --flash-solo only
               when the board was picked at its prompt); --read-node-config printing the unit
-              serial or "none".
+              serial in double quotes (also one reading "none" or with outer spaces) or a
+              bare none; main() running the config writer that the --serial refusal names
+              when several are given.
 Not covered:  argument parsing as a whole; esptool runs (tests/test_flasher.py).
 See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.py
 """
@@ -110,13 +112,50 @@ def test_read_node_config_says_when_there_is_no_board_profile(
     assert "Board profile: no board profile (updater defaults: TWAI tx GPIO4" in out
 
 
-def test_read_node_config_prints_the_unit_serial(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("serial", ["S3-001-IDU", "none", " rig 7 "])
+def test_read_node_config_prints_the_unit_serial_in_quotes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], serial: str
 ) -> None:
-    node = flasher.NodeConfig(None, None, "S3-001-IDU")
+    # The board's own text: quoted, so a serial reading "none" is not taken for an absent one.
+    node = flasher.NodeConfig(None, None, serial)
     monkeypatch.setattr(flasher, "read_node_config", lambda *_a, **_k: node)
     cli._read_node_config("COM9")
-    assert capsys.readouterr().out.endswith("Unit serial: S3-001-IDU\n")
+    assert capsys.readouterr().out.endswith(f'\nUnit serial: "{serial}"\n')
+
+
+@pytest.mark.parametrize(
+    ("mode", "writer"),
+    [
+        (["--flash", "--provision-node", "--flash-solo", "idu", "--bundle", "b"], "flash_solo"),
+        (["--flash", "--provision-node", "--product", "IDU Radar"], "provision_node"),
+        (["--flash", "--product", "IDU Radar"], "flash"),
+    ],
+    ids=["all-three", "flash-and-provision-node", "flash"],
+)
+def test_main_runs_the_config_writer_that_the_serial_refusal_names(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: list[str],
+    writer: str,
+) -> None:
+    ran: list[str] = []
+    for name in ("flash", "provision_node", "flash_solo"):
+        monkeypatch.setattr(flasher, name, lambda *_a, _name=name, **_k: ran.append(_name))
+    argv = [*mode, "--port", "COM9", "--serial", "S3-001-IDU"]
+
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
+    cli.main()
+    assert ran == [writer]
+
+    # The same arguments plus a flag that runs instead: the refusal names that same writer.
+    monkeypatch.setattr(flasher, "list_probes", _fail_if_called)
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv, "--list"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    flag = f"--{writer.replace('_', '-')}"
+    assert f"--list runs instead of {flag} when both are given" in capsys.readouterr().err
+    assert ran == [writer]
 
 
 @pytest.mark.parametrize(
