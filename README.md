@@ -24,7 +24,8 @@ keyboard-driven dashboard (or headless flags) covers four jobs:
    flash over SWD with pyOCD. See [PSoC 6 (IDU Radar)](#psoc-6-idu-radar).
 3. **Set up a SOLO ODU, IDU or IDU Interaction board (ESP32-S3)** over the
    board's **own** USB port — writes the Embedded-CAN-Bootloaders bundle plus
-   the board's `cancfg` (device config block and board profile) with
+   the board's `cancfg` (device config block, board profile and, if given, a
+   unit serial such as `S3-001-IDU`) with
    **esptool**. The same port can provision or read just the `cancfg` of an
    ESP32-S3 CAN node. See
    [SOLO boards](#solo-boards-esp32-s3) and
@@ -151,8 +152,10 @@ The TUI remembers its choices between launches in one JSON file per user:
   last 10 Recent runs, the selected row, folded groups and, per picker kind
   (`.hex`, app `.bin`, bundle folder), the last 5 files picked, listed under
   `── Recent ──` at the top of the file browser. Nothing sensitive is stored.
-  An RA4M1 unit serial is never saved: it belongs to one board, so every
-  bootloader flash asks for it again, starting blank.
+  A unit serial is never saved: it belongs to one board, so every RA4M1
+  bootloader flash, SOLO flash and SOLO provision asks for it again, starting
+  blank. A SOLO config read shows the board's serial in the session log only;
+  its saved result just says where to find it.
 - **When:** written atomically after every edit, confirmed run or fold, and on
   quit. Headless flags never read or write it.
 - **Bad or moved files:** a saved path that no longer exists falls back to its
@@ -182,7 +185,7 @@ browser.
 | RA4M1 bootloader | the `.hex` (bundled `bootloader-uno_r4.hex` by default); the USB device: *Keep bootloader default* (no config block), a known device (its CAN IDs are fixed from the board table) or *Custom…* (a name and an optional CAN ID pair, both or neither); the USB manufacturer; with a device, the unit serial (blank = none, and a serial already on the board is kept; see [Unit serial](#unit-serial)) |
 | RA4M1 application | the `.bin`. The TUI always writes it at `0x4000`; a board still on the first 32 KB Embassy bootloader needs the headless `--flash-app … --app-address 0x8000` instead |
 | PSoC 6 | the `.hex` (the bundled full image by default); see [below](#psoc-6-idu-radar) |
-| SOLO board | the board's own port, picked from the detected ports (the ESP-Prog-2 bridge is marked as not a SOLO board) or typed; the bundle source. The app, migrate flag and manufacturer come from `/ a`, `/ m` and `/ e` |
+| SOLO board | the board's own port, picked from the detected ports (the ESP-Prog-2 bridge is marked as not a SOLO board) or typed; the bundle source; the unit serial (blank = none, and a serial already on the board is kept; see [Unit serial](#unit-serial)). The app, migrate flag and manufacturer come from `/ a`, `/ m` and `/ e` |
 | ESP-Prog-2 | nothing: the bundled `esp-prog2.bin` goes to the ESP-Prog-2's serial port |
 
 The RA4M1 rows need a Detect that found the RA4M1; one runs at start-up and
@@ -194,7 +197,7 @@ The RA4M1 rows need a Detect that found the RA4M1; one runs at start-up and
 the chip or board, the image(s), the address range or layout, for an RA4M1
 application what happens to the bootloader's metadata block at `0x3F800`
 (erased, or overwritten by the image) and, for config writes, the
-manufacturer, product and CAN IDs, plus the RA4M1 unit serial (flagged when
+manufacturer, product and CAN IDs, plus the unit serial (flagged when
 it is not in the standard form; left blank, the row says a serial already on
 the board is kept). **`y`** starts the write,
 **`n`** or **`esc`** cancels. An application image outside the bootloader's app
@@ -265,9 +268,11 @@ uv run esp-prog2-flasher --flash-probe --probe-bin path/to/other.bin
 uv run esp-prog2-flasher --update-probe-fw   # fetch official JTAG image as esp-prog2-official-jtag.bin (reference)
 
 uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar"   # ESP32-S3 CAN node config (see below)
+uv run esp-prog2-flasher --provision-node --port COM7 --product "SOLO IDU Controller" --serial S3-001-IDU   # also write this board's unit serial
 uv run esp-prog2-flasher --read-node-config --port COM7
 
 uv run esp-prog2-flasher --flash-solo idu --port COM7 --bundle path/to/bundle   # SOLO board (see below)
+uv run esp-prog2-flasher --flash-solo idu --port COM7 --serial S3-001-IDU       # also write this board's unit serial
 ```
 
 `--freq <hz>` overrides the SWD clock for target flashing (default 1 MHz).
@@ -303,46 +308,67 @@ decimal, `0x000..0x7FF`). Omit both to keep the bootloader defaults
 #### Unit serial
 
 `--serial TEXT` writes a per-board serial (e.g. `A7-000-IDU`, `A7-1000-IDU`,
-`A7-999999-ODU`) alongside the config block, so the bootloader can report which
-unit a board is. It is free text: up to 32 printable ASCII characters, with no
-space at either end and no comma (the bootloader shows the serial as the USB
-serial-number string, and Windows ignores a USB serial number that has a
-comma). The same rule applies to `--serial`, the prompt and the TUI.
+`A7-999999-ODU`, or `S3-001-IDU` on an ESP32-S3 board) alongside the config
+block, so the bootloader or updater can report which unit a board is. It works
+with `--flash` (RA4M1), `--provision-node` and `--flash-solo` (ESP32-S3), and
+in the TUI's bootloader flash, SOLO flash and SOLO provision. It is free text:
+up to 32 printable ASCII characters, with no space at either end and no comma
+(the serial is shown as the USB serial-number string, and Windows ignores a USB
+serial number that has a comma). The same rule applies to `--serial`, the
+prompt and the TUI on every target.
 
 - **A separate record.** The serial goes in its own 44-byte *unit serial
-  record* at the config base + `0x100` (`0x40101D00` on the RA4M1). The device
-  config block is not changed by it: it stays the 80-byte v2 block every
-  bootloader reads. On a board with no serial, `--flash` without one writes
-  exactly what it wrote before; with a serial it writes the block, `0xFF` up
-  to `0x100` and the record (300 bytes) in one step, and verifies all of it by
-  read-back.
+  record* at the config base + `0x100`: `0x40101D00` on the RA4M1, `cancfg +
+  0x100` on an ESP32-S3 board, the same bytes on both. The device config block
+  is not changed by it: it stays the 80-byte v2 block every bootloader reads,
+  and on the ESP32-S3 the board-profile record at `cancfg + 0x50` ends below
+  it. On a board with no serial, a write without one writes exactly what it
+  wrote before; with a serial, `--flash` writes the block, `0xFF` up to
+  `0x100` and the record (300 bytes) in one step, and verifies all of it by
+  read-back. `--provision-node` for a non-SOLO product writes the same 300
+  bytes; for a SOLO product, and in `--flash-solo`, the record sits at `0x100`
+  of the 4 KB `cancfg` image.
 - **A serial on the board is kept.** The block and the record share one 1 KB
-  data-flash erase block, so every config write rewrites both. Before it
-  writes, `--flash` (and the TUI's bootloader flash) reads the record already
+  data-flash erase block on the RA4M1 and the 4 KB `cancfg` sector on the
+  ESP32-S3, so every config write rewrites both. Before it writes or erases
+  anything, each of them (and its TUI twin) reads the record already
   on the board: with no new serial it writes a valid one back unchanged and
   logs `Keeping the unit serial already on the board: …`; a new serial
-  replaces it, and the log names the one it replaced. A record that cannot be
-  read or is not valid counts as no serial. Nothing clears a serial: write a
-  new one over it. A flash with no device writes no config block and leaves
-  the data flash alone.
-- **Who reports it.** Only a bootloader that knows the record: the C RA4M1
-  bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`.
-  An older one (the bundled `c-cpp-ra4m1-v1.2.0` included) ignores the record
-  and keeps using the block's names and CAN IDs, so no newer `--hex` is needed
-  to write a serial; the flash log names who reports it.
-- **`--flash` only, for now.** `--serial` is rejected (exit `2`) without
-  `--flash` and with `--provision-node`, `--read-node-config` or `--flash-solo`:
-  writing the record into an ESP32-S3 board's `cancfg` partition is not
-  supported yet. It is also rejected when `--flash` comes with a flag that
+  replaces it and the log says `The new unit serial replaces the one already
+  on the board: …`. A record that cannot be read or is not valid counts as no
+  serial, and so does whatever a blank board or a stock layout holds at that
+  offset: only the record's magic and a matching CRC32 make a serial. (One
+  exception: `--provision-node` for a SOLO product still fails when that read
+  fails, because the same read tells it the board-profile record version.)
+  Nothing clears a serial: write a new one over it. A flash with no device
+  writes no config block and leaves the data flash alone.
+- **Who reports it.** Only firmware that knows the record: the C RA4M1
+  bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`,
+  and the ESP32 updater from releases after `c-cpp-esp32-v1.4.0`, which reports
+  it over CAN and as its USB serial number. An older one (the bundled
+  `c-cpp-ra4m1-v1.2.0` and the default `c-cpp-esp32-v1.4.0` bundle included)
+  ignores the record and keeps using the block's names and CAN IDs, so no
+  newer `--hex` or bundle is needed to write a serial; the log names who
+  reports it.
+- **31 characters over USB on the ESP32.** The ESP32 updater's USB serial
+  number carries 31 characters. A 32-character serial is written in full and
+  CAN reports all of it, but its last character is missing from the USB
+  string; the write logs one warning.
+- **Where it applies.** `--serial` is rejected (exit `2`) without `--flash`,
+  `--provision-node` or `--flash-solo`, and with `--read-node-config`, which
+  only reads. It is also rejected when one of the three comes with a flag that
   runs instead of it (`--list`, `--detect`, `--update-probe-fw`, `--flash-app`,
   `--flash-psoc6`, `--flash-probe`), because the serial would not be written.
 - **It needs a device.** The record is only written together with the config
-  block, so `--serial` without a device (`--product`, or one picked at the
-  prompt) exits `2`.
+  block, so `--flash --serial` without a device (`--product`, or one picked at
+  the prompt) exits `2`. `--provision-node` always has its `--product` and
+  `--flash-solo` its preset.
 - **Prompt.** When the device is picked at the interactive prompt and `--serial`
   was not given, `--flash` asks for the serial once (blank, or Ctrl+Z / Ctrl+D,
-  = none). `--serial ""` means no new serial and skips that question. With
-  `--product` on the command line nothing is asked.
+  = none). `--flash-solo` does the same when the board was picked at its
+  prompt. `--serial ""` means no new serial and skips that question. With
+  `--product` or the board on the command line nothing is asked, and
+  `--provision-node` never asks.
 - **Naming scheme.** The standard form is one uppercase letter, one digit, `-`,
   three or more digits, `-`, one uppercase letter and `DU`. Any other text
   prints a warning on stderr and is still written as given.
@@ -378,16 +404,25 @@ from their `cancfg` data partition. This is written with esptool over the
 uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar"
 # Custom device with its own CAN ID pair.
 uv run esp-prog2-flasher --provision-node --port COM7 --product "My Node" --boot-cmd-id 0x700 --boot-reply-id 0x711
+# Also write this board's unit serial (without --serial, one already on the node is kept).
+uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar" --serial S3-001-IDU
 # Read back and decode what the node will use.
 uv run esp-prog2-flasher --read-node-config --port COM7
 ```
 
 - `--provision-node` needs `--product` and takes `--manufacturer`,
   `--boot-cmd-id` and `--boot-reply-id` with the same rules as `--flash`. It
-  writes the block, reads it back and fails if any byte differs. For a SOLO
+  writes the block, reads it back and fails if any byte differs, naming the
+  first differing offset. For a SOLO
   product it writes the preset's whole `cancfg` (block plus board-profile
   record): the record goes in as v2 only when the node already holds a valid v2
   record, otherwise as v1 (see [SOLO boards](#solo-boards-esp32-s3)).
+- `--serial TEXT` adds the board's [unit serial](#unit-serial) record at
+  `cancfg + 0x100`. esptool erases the whole 4 KB `cancfg` sector it writes
+  into, so `--provision-node` first reads the start of `cancfg`: without
+  `--serial` a valid record already there is written back byte for byte, and a
+  new serial replaces it. With no record to write or keep, a non-SOLO product
+  still gets the 80-byte block alone.
 - The `cancfg` offset comes from the node's partition table at `0x8000`.
   With no valid table there (e.g. blank flash) it falls back to `0x11000`. A
   valid table without a `cancfg` partition is an error, because the node
@@ -400,6 +435,9 @@ uv run esp-prog2-flasher --read-node-config --port COM7
   when the record is absent or invalid. A v2 record adds its hold-HIGH mask and
   I2C safe writes when it has them, e.g. `..., hold-HIGH mask 0x200000, I2C SDA
   GPIO8 SCL GPIO9 @ 0x2C: 0x30=0x00 0x40=0x00 ...`. The TUI's `/ r` shows the same.
+  The same read covers the unit serial record: the last line is
+  `Unit serial: S3-001-IDU`, or `Unit serial: none` when the record is absent
+  or invalid. `--serial` is rejected with `--read-node-config`.
 - Both keep the chip in download mode between esptool runs (`--after no-reset`)
   and end with the same watchdog reset as `--flash-solo`, so the board reboots
   into its firmware once, at the end.
@@ -439,7 +477,8 @@ older bundle pass `--bundle-tag c-cpp-esp32-v1.3.0` (ODU and IDU only) or
 `--bundle` with an unzipped bundle.
 
 `cancfg` (`0x11000`, 4 KB) holds the 80-byte v2 device config block (name and
-CAN ID pair), then at `+0x50` a **board-profile record**, then `0xFF`. Older
+CAN ID pair), then at `+0x50` a **board-profile record**, at `+0x100` the
+optional [unit serial](#unit-serial) record, and `0xFF` everywhere else. Older
 readers only read the first 80 bytes. If the record is missing or invalid, the
 updater falls back to TX 4, RX 5, 250 kbit/s and no holds. The record comes in
 two versions, both shared byte-for-byte with the Embedded-CAN-Bootloaders
@@ -506,8 +545,10 @@ uv run esp-prog2-flasher --flash-solo idu --port COM8 --bundle path/to/esp32s3-c
 uv run esp-prog2-flasher --flash-solo idu --port COM8 --bundle-tag c-cpp-esp32-vX.Y.Z
 # Also install an app in ota_0; erase a stock Arduino layout's leftovers first.
 uv run esp-prog2-flasher --flash-solo odu --port COM7 --bundle bundle/ --app firmware.bin --migrate-stock
-# Omit the board on a terminal to pick it from a prompt.
+# Omit the board on a terminal to pick it from a prompt (which then also asks for the serial).
 uv run esp-prog2-flasher --flash-solo --port COM7 --bundle bundle/
+# Also write this board's unit serial; without --serial, one already on the board is kept.
+uv run esp-prog2-flasher --flash-solo idu --port COM8 --serial S3-001-IDU
 ```
 
 The Interaction board ships on the stock Arduino-ESP32 layout and bootloader
@@ -533,16 +574,21 @@ filesystem, so the first user of `assets` must format it before mounting it.
 
 Flash sequence, each step one esptool run:
 
-1. With `--migrate-stock`, and always for `interaction` (node-16MB): erase
+1. Read the first 300 bytes at `0x11000` for a unit serial record already on
+   the board. The erase and the write below both wipe it, so it is read first.
+   A failed read, an invalid record, or whatever a blank or stock board holds
+   there counts as no serial and never stops the flash.
+2. With `--migrate-stock`, and always for `interaction` (node-16MB): erase
    `0x10000..0x1FFFF`.
-2. One `write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`:
+3. One `write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`:
    bootloader at `0x0`, the layout's partition table at `0x8000`, blank
    otadata at `0xE000`, the CAN updater at the layout's `factory` offset
    (`0x20000` on node-4MB and node-16MB, `0xFA0000` on idu-16MB), and `cancfg`
    at `0x11000` (board-profile record v2 or v1, picked from the bundle's version
-   as above).
-3. Read `cancfg` back and fail if any byte differs.
-4. With `--app`: write it at the layout's `ota_0` (`0x80000` on node-4MB and
+   as above, plus the unit serial record: the one for `--serial`, else the
+   valid one read in step 1, byte for byte).
+4. Read `cancfg` back and fail if any byte differs.
+5. With `--app`: write it at the layout's `ota_0` (`0x80000` on node-4MB and
    node-16MB, `0x20000` on idu-16MB) plus an otadata image selecting `ota_0`.
    Without `--app` the board boots the CAN updater.
 
@@ -551,11 +597,14 @@ Every step runs with `--after no-reset`. A final `chip-id` call with
 RTS hard reset does not reboot the chip over USB-Serial-JTAG. The USB port
 vanishes as the chip resets, so esptool exits non-zero there; the tool ignores
 that exit code and logs "board rebooted (the USB port re-enumerates)". The manifest (format 1, esp32s3, dio/80m, `cancfg` at
-`0x11000`), the app image and the device names are all checked before esptool
-first runs.
+`0x11000`), the app image, the device names and the serial are all checked
+before esptool first runs.
 
 - Preset CAN IDs are fixed: `--boot-cmd-id`/`--boot-reply-id` and `--product`
   are rejected. `--manufacturer` works as for `--flash`.
+- `--serial TEXT` writes the board's [unit serial](#unit-serial), e.g.
+  `S3-001-IDU`; without it a serial already on the board is kept. Updaters up
+  to `c-cpp-esp32-v1.4.0` ignore the record, which is harmless.
 - `--bundle-tag` needs the [GitHub CLI](https://cli.github.com/) (`gh auth
   login`). A tag that is not published yet fails with a clear "not found"
   error; pass `--bundle` instead.
@@ -568,11 +617,13 @@ first runs.
 - **TUI:** each preset is a row under *SOLO boards · USB*; `enter` on it does the
   same. The wizard asks for the board's own port (picked from the detected ports,
   where the ESP-Prog-2's bridge port is marked as not a SOLO board, or typed) and
-  the bundle source (the release tag or a local unzipped folder). The optional app
+  the bundle source (the release tag or a local unzipped folder), then the unit
+  serial (blank = none, and a serial already on the board is kept). The optional app
   `.bin` (`/ a`), migrate-stock (`/ m`) and manufacturer (`/ e`) are set from the
   dashboard and shown in the summary. `/ n` writes only the preset's cancfg like
-  `--provision-node`; `/ r` shows the decoded block or "unprovisioned" like
-  `--read-node-config`.
+  `--provision-node` and asks for the port and the unit serial; `/ r` shows the
+  decoded block or "unprovisioned" like `--read-node-config`, and writes the
+  board's unit serial to the session log (`/ l`).
 
 ## What it does
 
