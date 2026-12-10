@@ -10,11 +10,14 @@ Covers:       the 80-byte block layout and CRC, name and CAN ID validation error
               encoding, the DEVICE_CAN_IDS / DEVICE_NAMES / boot_ids_for_device contract,
               parse_config_block (round-trips, v1 acceptance, bad magic/version/length/CRC,
               erased flash, per-ID fallback for out-of-range IDs), the 44-byte unit serial
-              record (golden vector, layout, round-trips up to a 32-character serial, serial
-              validation errors, an empty serial refused, parse_serial_record returning None
-              for erased or all-zero bytes, bad magic/version/length/CRC, serial_len 0 and a
-              short read), build_config_image (block, 0xFF gap, record at 0x100; the unchanged
-              80-byte block without a serial), serial_follows_scheme, and
+              record (a golden vector pinned as literal bytes, the firmware's own, layout,
+              round-trips up to a 32-character serial, the serial rule: too long, not
+              printable ASCII, a space at either end, spaces only, a comma; an empty serial
+              refused, parse_serial_record returning None for erased or all-zero bytes, bad
+              magic/version/length/CRC, serial_len 0, a short read and a control or non-ASCII
+              byte under a valid CRC, while still reading a comma or an outer space),
+              build_config_image and with_serial_record (block, 0xFF gap, record at 0x100; the
+              unchanged 80-byte block without a serial), serial_follows_scheme, and
               flasher.parse_partition_table / cancfg_offset_from_table.
 Not covered:  programming the block to hardware, the RA4M1 data-flash read-back, and the
               esptool reads/writes of a node's flash (flasher.py).
@@ -56,6 +59,7 @@ from esp_prog2_flasher.dfu_config import (
     parse_serial_record,
     serial_follows_scheme,
     validate_serial,
+    with_serial_record,
 )
 from esp_prog2_flasher.flasher import (
     DEFAULT_CANCFG_OFFSET,
@@ -538,6 +542,18 @@ def test_config_image_is_the_block_a_gap_and_the_record_at_0x100() -> None:
     # Each half still decodes on its own, as the firmware reads them.
     assert parse_config_block(image) == DfuConfig("Acme", "Widget-1", 0x700, 0x701)
     assert parse_serial_record(image[SERIAL_RECORD_OFFSET:]) == "A7-000-IDU"
+
+
+def test_with_serial_record_lays_a_record_out_as_read_without_checking_it() -> None:
+    block = build_config_block("Acme", "Widget-1", 0x700, 0x701)
+    # A record this tool would not write (a comma, reserved bytes of zero) is kept as it is.
+    record = _reseal(struct.pack("<IBBH", 0xDF5E71A1, 1, 6, 0) + b"rig, 7" + b"\xff" * 26)
+    image = with_serial_record(block, record)
+    assert image == block + b"\xff" * (0x100 - BLOCK_SIZE) + record
+    assert parse_serial_record(image[SERIAL_RECORD_OFFSET:]) == "rig, 7"
+    assert build_config_image("Acme", "Widget-1", 0x700, 0x701, "A7-000-IDU") == (
+        with_serial_record(block, build_serial_record("A7-000-IDU"))
+    )
 
 
 @pytest.mark.parametrize("serial", [None, ""])

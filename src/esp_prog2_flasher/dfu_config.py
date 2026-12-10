@@ -9,7 +9,7 @@ from a device exactly as the firmware's dfu_config_parse/dfu_config_can_ids do.
 It also encodes and decodes the 44-byte unit serial record: a per-board serial text (e.g.
 A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base, so
 the block stays v2 and a reader that does not know the record just ignores it.
-build_config_image lays out both for the RA4M1 data flash.
+build_config_image and with_serial_record lay out both for the RA4M1 data flash.
 
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
@@ -21,7 +21,8 @@ Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
              text and the decoder's fallback); reading the block off a device (flasher.py);
-             which flash paths write a serial (flasher.py, cli.py).
+             which flash paths write a serial, and keeping the one already on a board
+             (flasher.py, cli.py).
 Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS and field limits
              are shared byte-for-byte with the bootloader that reads this block. Do not change
              any of them without changing the bootloader too. The provisioning defaults and
@@ -453,6 +454,10 @@ def build_config_image(
     ``build_config_block`` returns it. With one, the block is followed by 0xFF up to
     ``SERIAL_RECORD_OFFSET`` and then the unit serial record (300 bytes in all).
 
+    The image replaces the whole data-flash erase block it is written to, so an image
+    without a record erases a serial already there: a caller that must keep one reads
+    its record first and lays it out with ``with_serial_record`` (flasher.flash does).
+
     Raises:
         InvalidNameError: if a name or the serial violates the contract.
         InvalidCanIdError: if the ID pair is half-specified or out of range.
@@ -460,5 +465,14 @@ def build_config_image(
     block = build_config_block(manufacturer, product, boot_cmd_id, boot_reply_id)
     if not serial:
         return block
+    return with_serial_record(block, build_serial_record(serial))
+
+
+def with_serial_record(block: bytes, record: bytes) -> bytes:
+    """Lay ``record`` out after ``block``: 0xFF up to ``SERIAL_RECORD_OFFSET``, then the record.
+
+    ``block`` is the 80-byte config block and ``record`` a 44-byte unit serial record,
+    as built by ``build_serial_record`` or read off a board. Neither is checked here.
+    """
     gap = bytes([_PAD_BYTE]) * (SERIAL_RECORD_OFFSET - len(block))
-    return block + gap + build_serial_record(serial)
+    return block + gap + record

@@ -35,8 +35,11 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               flash (pyOCD faked) programming and reading back the 300-byte block-plus-record
               image at CONFIG_ADDRESS with a serial (the bundled bootloader included) and the
               80-byte block alone without one, logging what it writes and who reports the
-              serial; a read-back difference in the block or the record failing with a
-              message that holds neither the serial nor its hex,
+              serial; reading the record already on the board before the write and, with no
+              new serial, writing a valid one back byte for byte (write_dfu_config too), a
+              new serial replacing it, an invalid or unreadable one counting as none; a
+              read-back difference in the block or the record failing with a message that
+              holds neither the serial nor its hex,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -1342,24 +1345,39 @@ def test_flash_rejects_an_invalid_serial_before_choosing_a_probe(
     assert logged == []
 
 
+_RECORD_ADDRESS = CONFIG_ADDRESS + SERIAL_RECORD_OFFSET
 _ERASE_BLOCK_SIZE = 0x400
+_BOARD_SERIAL = "B2-123-ODU"
 _ACME_BLOCK = build_config_block("Acme", "Widget-1", 0x700, 0x701)
 _GAP = b"\xff" * (SERIAL_RECORD_OFFSET - BLOCK_SIZE)
 DataFlashAccess = tuple[str, int, int | bytes]
 
 
+def _serial_record(serial: bytes, reserved: int = 0xFFFF) -> bytes:
+    """A CRC-valid unit serial record built independently of the module, any bytes allowed."""
+    body = struct.pack("<IBBH", 0xDF5E71A1, 1, len(serial), reserved) + serial.ljust(32, b"\xff")
+    return body + struct.pack("<I", zlib.crc32(body))
+
+
 def _fake_pyocd(
-    monkeypatch: pytest.MonkeyPatch, corrupt_at: int | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    on_board: bytes = b"",
+    corrupt_at: int | None = None,
+    fail_first_read: bool = False,
 ) -> list[DataFlashAccess]:
-    """Fake pyOCD under flasher: the 1 KB config erase block.
+    """Fake pyOCD under flasher: the 1 KB config erase block, holding ``on_board`` at +0x100.
 
     Returns the list the data-flash accesses are appended to, in order: ("read", address,
     size) and ("write", address, the bytes given). A write replaces the whole erase block,
     as the bundled data-flash algorithm's 1 KB page does. ``corrupt_at`` flips the byte
-    stored at that offset by every write.
+    stored at that offset by every write; ``fail_first_read`` makes the first read a pyOCD
+    transfer error.
     """
+    from pyocd.core.exceptions import TransferError
+
     accesses: list[DataFlashAccess] = []
     erase_block = bytearray(b"\xff" * _ERASE_BLOCK_SIZE)
+    erase_block[SERIAL_RECORD_OFFSET : SERIAL_RECORD_OFFSET + len(on_board)] = on_board
 
     class FakeProgrammer:
         def __init__(self, _session: object, **_kwargs: object) -> None:
@@ -1384,7 +1402,10 @@ def _fake_pyocd(
             pass
 
     def read_memory_block8(address: int, size: int) -> list[int]:
+        first = not [access for access in accesses if access[0] == "read"]
         accesses.append(("read", address, size))
+        if fail_first_read and first:
+            raise TransferError("fake SWD fault")
         offset = address - CONFIG_ADDRESS
         return list(erase_block[offset : offset + size])
 
@@ -1418,8 +1439,12 @@ def _flash_acme(hex_path: Path, serial: str | None) -> list[str]:
 
 
 def _config_accesses(image: bytes) -> list[DataFlashAccess]:
-    """What every config write does: write ``image``, then read it back."""
-    return [("write", CONFIG_ADDRESS, image), ("read", CONFIG_ADDRESS, len(image))]
+    """What every config write does: read the old record, write ``image``, read it back."""
+    return [
+        ("read", _RECORD_ADDRESS, SERIAL_RECORD_SIZE),
+        ("write", CONFIG_ADDRESS, image),
+        ("read", CONFIG_ADDRESS, len(image)),
+    ]
 
 
 @pytest.mark.parametrize("bundled", [False, True], ids=["another-image", "bundled-bootloader"])
@@ -1442,10 +1467,11 @@ def test_flash_writes_and_verifies_the_block_and_the_serial_record_in_one_image(
     assert logged.index(wrote) < logged.index(verified)
     assert "unit serial is reported only by" in reported_by
     assert LAST_RELEASE_WITHOUT_SERIAL in reported_by
+    assert not [line for line in logged if "on the board" in line]
 
 
 @pytest.mark.parametrize("serial", [None, ""])
-def test_flash_without_a_serial_writes_the_80_byte_block_alone(
+def test_flash_without_a_serial_on_a_board_without_one_writes_the_80_byte_block_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str | None
 ) -> None:
     accesses = _fake_pyocd(monkeypatch)
@@ -1456,6 +1482,92 @@ def test_flash_without_a_serial_writes_the_80_byte_block_alone(
     assert f"Writing DFU config block (80 bytes) @ 0x{CONFIG_ADDRESS:08X}" in logged
     assert "DFU config verified." in logged
     assert not [line for line in logged if "unit serial" in line]
+
+
+@pytest.mark.parametrize("serial", [None, ""])
+@pytest.mark.parametrize(
+    ("on_board", "board_serial"),
+    [
+        (build_serial_record(_BOARD_SERIAL), _BOARD_SERIAL),
+        # Records this tool would not write are still the board's serial: kept byte for byte.
+        (_serial_record(b"rig, 7"), "rig, 7"),
+        (_serial_record(_BOARD_SERIAL.encode(), reserved=0), _BOARD_SERIAL),
+    ],
+    ids=["standard", "comma", "reserved-zero"],
+)
+def test_flash_without_a_serial_keeps_the_one_already_on_the_board(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    serial: str | None,
+    on_board: bytes,
+    board_serial: str,
+) -> None:
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board)
+
+    logged = _flash_acme(_boot_hex(tmp_path), serial)
+
+    # The old record is read before the write that erases it, then written back after the block.
+    assert accesses == _config_accesses(_ACME_BLOCK + _GAP + on_board)
+    kept = f"Keeping the unit serial already on the board: {board_serial}"
+    wrote = f"Writing DFU config block and unit serial record (300 bytes) @ 0x{CONFIG_ADDRESS:08X}"
+    assert logged.index(kept) < logged.index(wrote)
+    assert "DFU config and unit serial record verified." in logged
+    assert not [line for line in logged if "reported only by" in line or "replaces" in line]
+
+
+@pytest.mark.parametrize(
+    ("on_board", "replaced"),
+    [(build_serial_record(_BOARD_SERIAL), True), (build_serial_record(_SERIAL), False)],
+    ids=["another-serial", "the-same-serial"],
+)
+def test_flash_with_a_serial_replaces_the_one_already_on_the_board(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_board: bytes, replaced: bool
+) -> None:
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board)
+
+    logged = _flash_acme(_boot_hex(tmp_path), _SERIAL)
+
+    assert accesses == _config_accesses(_ACME_BLOCK + _GAP + build_serial_record(_SERIAL))
+    replaces = f"The new unit serial replaces the one already on the board: {_BOARD_SERIAL}"
+    assert (replaces in logged) is replaced
+    assert len([line for line in logged if "on the board" in line]) == int(replaced)
+
+
+@pytest.mark.parametrize(
+    "on_board",
+    [
+        pytest.param(b"\x00" * SERIAL_RECORD_SIZE, id="all-zero"),
+        pytest.param(build_serial_record(_BOARD_SERIAL)[:-1] + b"\x00", id="bad-crc"),
+        pytest.param(_serial_record(b""), id="serial-len-0"),
+        pytest.param(_serial_record(b"B2\x1b123-ODU"), id="control-character"),
+    ],
+)
+def test_flash_treats_an_invalid_record_on_the_board_as_no_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_board: bytes
+) -> None:
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board)
+
+    logged = _flash_acme(_boot_hex(tmp_path), None)
+
+    assert accesses == _config_accesses(_ACME_BLOCK)
+    assert not [line for line in logged if "unit serial" in line]
+
+
+@pytest.mark.parametrize("serial", [None, _SERIAL])
+def test_flash_goes_on_when_the_record_on_the_board_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str | None
+) -> None:
+    on_board = build_serial_record(_BOARD_SERIAL)
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board, fail_first_read=True)
+
+    logged = _flash_acme(_boot_hex(tmp_path), serial)
+
+    image = _ACME_BLOCK + _GAP + build_serial_record(serial) if serial else _ACME_BLOCK
+    assert accesses == _config_accesses(image)
+    unread = "Could not read the unit serial record on the board: treating it as having none."
+    assert logged.index(unread) < logged.index("Resetting target")
+    assert logged[-1] == "Done."
+    assert not [line for line in logged if _BOARD_SERIAL in line]
 
 
 @pytest.mark.parametrize(
@@ -1480,6 +1592,19 @@ def test_flash_fails_on_a_readback_difference_without_showing_the_serial(
     for text in (message, repr(failure.value)):
         assert _SERIAL not in text
         assert _SERIAL.encode().hex() not in text.lower()
+
+
+def test_write_dfu_config_keeps_the_serial_already_on_the_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on_board = build_serial_record(_BOARD_SERIAL)
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board)
+    logged: list[str] = []
+
+    flasher.write_dfu_config("Acme", "Widget-1", log=logged.append)
+
+    assert accesses == _config_accesses(build_config_block("Acme", "Widget-1") + _GAP + on_board)
+    assert f"Keeping the unit serial already on the board: {_BOARD_SERIAL}" in logged
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in

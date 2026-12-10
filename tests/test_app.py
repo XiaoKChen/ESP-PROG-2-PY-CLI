@@ -12,9 +12,11 @@ Covers:       mounting at 80x24 and 120x40 with every panel and every target's d
               cli.py's --flash-solo), provision and read config like --provision-node and
               --read-node-config; the RA4M1 bootloader wizard with a known and a custom device;
               its unit serial (asked after the manufacturer only with a device, validated,
-              blank = none, on the confirm summary with an off-scheme note, in the log and in
-              the flasher.flash call, never in Settings or the state file, never prefilled on
-              the next flash, and absent from the config-block edit flow);
+              blank = none with the confirm row saying the board's is kept, on the confirm
+              summary with an off-scheme note, in the log and in the flasher.flash call, never
+              in Settings or the state file, also not after a flash whose read-back failed
+              (the real flasher.flash over a faked pyOCD), never prefilled on the next flash,
+              and absent from the config-block edit flow);
               the RA4M1 app flash confirm's Metadata row (erase, covered) on one line of
               the 80x24 confirm pane, its Refused row (no Address or Metadata, no y hint, y
               ignored, n closes) for an image outside the bootloader's app range, the app
@@ -560,7 +562,7 @@ def test_bootloader_wizard_with_a_known_device_fixes_its_can_ids(
         await pilot.press("enter", "enter", "enter")  # the device, the manufacturer, no serial
         rows = dict(wizard(app).confirm.rows)  # type: ignore[union-attr]
         assert rows["Product"] == device
-        assert rows["Serial"] == "none"
+        assert rows["Serial"] == "none (a serial already on the board is kept)"
         await pilot.press("y")
         await settle(app, pilot)
         assert len(calls) == 1
@@ -727,6 +729,8 @@ def test_serial_is_carried_by_the_job_and_never_by_the_settings() -> None:
 
     _settings, blank = flow.resolve({**answers, "serial": ""})
     assert isinstance(blank, flows.BootFlashJob) and blank.serial is None
+    kept_text = "none (a serial already on the board is kept)"
+    assert dict(flows.summary(blank).rows)["Serial"] == kept_text
     # A serial typed before stepping back to "keep bootloader default" has no block to go in.
     _settings, kept = flow.resolve({"device": flows.KEEP_DEFAULT_DEVICE, "serial": SERIAL})
     assert isinstance(kept, flows.BootFlashJob) and kept.serial is None

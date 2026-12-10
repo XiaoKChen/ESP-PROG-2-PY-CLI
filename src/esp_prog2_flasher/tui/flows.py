@@ -334,7 +334,7 @@ def _serial_steps(answers: Answers) -> list[Step]:
         TextStep(
             "serial",
             "Unit serial",
-            placeholder=f"blank = none, e.g. {SERIAL_SCHEME_EXAMPLE}",
+            placeholder=f"blank = none (the board's is kept), e.g. {SERIAL_SCHEME_EXAMPLE}",
             validate=_serial_or_blank,
         )
     ]
@@ -752,7 +752,7 @@ def _solo_config_rows(
 
 def _serial_text(serial: str | None) -> str:
     if not serial:
-        return "none"
+        return "none (a serial already on the board is kept)"
     if serial_follows_scheme(serial):
         return serial
     return f"{serial}  (not the standard form, like {SERIAL_SCHEME_EXAMPLE})"

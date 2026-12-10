@@ -47,10 +47,14 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              record v2 is written only where the updater reads it: by flash_solo when the
              bundle's version is at least PROFILE_V2_MIN_BUNDLE_VERSION, by provision_node
              when the node already holds a valid v2 record; v1 everywhere else.
-             A unit serial record is written only by flash and only together with the config
-             block (both sit in one data-flash erase block): never by write_dfu_config, and
-             not yet on the ESP32 paths. No error message carries a serial or the bytes of
-             the image: the TUI saves error text in its state file.
+             A new unit serial is written only by flash and only together with the config
+             block (both sit in one data-flash erase block), and not yet on the ESP32 paths.
+             Every RA4M1 config write (flash, write_dfu_config) replaces that whole erase
+             block, so it first reads the record already there and, given no new serial,
+             writes a valid one back unchanged: a serial is replaced, never silently erased,
+             and nothing here clears one. A record that cannot be read or is not valid
+             counts as none. No error message carries a serial or the bytes of the image:
+             the TUI saves error text in its state file.
 Concurrency: calls block until hardware I/O finishes; progress and log callbacks fire on the
              calling thread, so the TUI runs these functions in worker threads.
 Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also when a running
@@ -461,9 +465,12 @@ def flash(
     also written to the data flash in the same session (after the bootloader hex,
     before the final reset), optionally carrying a per-device ``boot_cmd_id`` /
     ``boot_reply_id`` CAN ID pair. Omit the names to leave the board on the
-    bootloader's compiled-in defaults. A ``serial`` (this board's text; ``None`` or
-    ``""`` = none) adds the unit serial record after the block, in the same write
-    and read-back; it is refused (``SerialRefusedError``) without the names.
+    bootloader's compiled-in defaults. A ``serial`` (this board's text) adds the unit
+    serial record after the block, in the same write and read-back; it is refused
+    (``SerialRefusedError``) without the names. With no ``serial`` (``None`` or
+    ``""``) a block write keeps the unit serial already on the board: its record is
+    read first and written back unchanged, and a new serial replaces it. Nothing
+    clears a serial.
     """
     from intelhex import IntelHex
     from pyocd.flash.file_programmer import FileProgrammer
@@ -510,6 +517,7 @@ def flash(
         programmer = FileProgrammer(session, progress=progress)
         programmer.program(str(hex_path))
         if config_image is not None:
+            config_image = _keep_board_serial(session, config_image, serial, _log)
             _program_config_image(session, config_image, _log)
             if serial:
                 _log(
@@ -789,6 +797,65 @@ def _config_image_or_none(
     return build_config_image(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
 
 
+def _enable_data_flash_reads(session: Session) -> None:
+    """Make the RA4M1 data flash readable over SWD in this halted ``session``."""
+    from .dfu_config import DATA_FLASH_ENABLE_ADDR
+
+    # The RA4M1 data-flash region (0x40100000) is unreadable over SWD until data-flash
+    # read access is enabled: R_FACI_LP->DFLCTL (0x407EC090) must be 1, followed by a
+    # tDSTOP settling wait (~6 us), or every read returns garbage. pyOCD's flash algo
+    # enables this internally while programming, but our manual reads run with
+    # DFLEN=0, so we must set it ourselves before each of them (FSP r_flash_lp.c ~L1101).
+    session.target.write_memory(DATA_FLASH_ENABLE_ADDR, 0x01, transfer_size=8)
+    time.sleep(0.001)  # generously covers the 6 us tDSTOP requirement.
+
+
+def _read_serial_record(session: Session, log: LogCallback) -> bytes:
+    """Read the unit serial record's bytes off the board, or ``b""`` when the read fails.
+
+    A failed read never raises: it must not abort the flash it is part of.
+    """
+    from pyocd.core import exceptions
+
+    from .dfu_config import CONFIG_ADDRESS, SERIAL_RECORD_OFFSET, SERIAL_RECORD_SIZE
+
+    try:
+        _enable_data_flash_reads(session)
+        return bytes(
+            session.target.read_memory_block8(
+                CONFIG_ADDRESS + SERIAL_RECORD_OFFSET, SERIAL_RECORD_SIZE
+            )
+        )
+    except exceptions.Error:
+        logger.warning("reading the unit serial record failed", exc_info=True)
+        log("Could not read the unit serial record on the board: treating it as having none.")
+        return b""
+
+
+def _keep_board_serial(
+    session: Session, image: bytes, serial: str | None, log: LogCallback
+) -> bytes:
+    """Return ``image`` with the unit serial record already on the board kept in it.
+
+    The config image replaces its whole data-flash erase block, the record included. So
+    the record is read first: given no new ``serial``, a valid one is laid out after the
+    block exactly as read, and a new ``serial`` replaces it. A record that cannot be read
+    or does not decode counts as none, and ``image`` comes back unchanged.
+    """
+    from .dfu_config import parse_serial_record, with_serial_record
+
+    record = _read_serial_record(session, log)
+    board_serial = parse_serial_record(record)
+    if board_serial is None:
+        return image
+    if not serial:
+        log(f"Keeping the unit serial already on the board: {board_serial}")
+        return with_serial_record(image, record)
+    if board_serial != serial:
+        log(f"The new unit serial replaces the one already on the board: {board_serial}")
+    return image
+
+
 def _program_config_image(session: Session, image: bytes, log: LogCallback) -> None:
     """Program ``image`` (the DFU config block, alone or followed by the unit serial
     record) to the DFU config address via the flash algorithm and read-back-verify.
@@ -796,7 +863,7 @@ def _program_config_image(session: Session, image: bytes, log: LogCallback) -> N
     """
     from pyocd.flash.loader import FlashLoader
 
-    from .dfu_config import CONFIG_ADDRESS, DATA_FLASH_ENABLE_ADDR, SERIAL_RECORD_OFFSET
+    from .dfu_config import CONFIG_ADDRESS, SERIAL_RECORD_OFFSET
 
     holds_record = len(image) > SERIAL_RECORD_OFFSET
     content = "DFU config block and unit serial record" if holds_record else "DFU config block"
@@ -805,14 +872,7 @@ def _program_config_image(session: Session, image: bytes, log: LogCallback) -> N
     loader.add_data(CONFIG_ADDRESS, image)
     loader.commit()
 
-    # The RA4M1 data-flash region (0x40100000) is unreadable over SWD until data-flash
-    # read access is enabled: R_FACI_LP->DFLCTL (0x407EC090) must be 1, followed by a
-    # tDSTOP settling wait (~6 us), or every read returns garbage. pyOCD's flash algo
-    # enables this internally while programming, but our manual read-back runs with
-    # DFLEN=0, so we must set it ourselves before verifying (FSP r_flash_lp.c ~L1101).
-    session.target.write_memory(DATA_FLASH_ENABLE_ADDR, 0x01, transfer_size=8)
-    time.sleep(0.001)  # generously covers the 6 us tDSTOP requirement.
-
+    _enable_data_flash_reads(session)
     readback = bytes(session.target.read_memory_block8(CONFIG_ADDRESS, len(image)))
     if readback != image:
         # Never the bytes themselves: they hold the unit serial (see the module Invariants).
@@ -833,7 +893,9 @@ def write_dfu_config(
     """Write only the DFU name config block to the RA4M1 data flash (standalone).
 
     Opens its own session, reset-and-halts, programs the 80-byte block through
-    the flash algorithm, and read-back-verifies. Raises on failure.
+    the flash algorithm, and read-back-verifies. Raises on failure. A unit serial
+    already on the board is kept, as in ``flash``: its record is written back after
+    the block.
     """
     from .dfu_config import build_config_block
 
@@ -853,7 +915,7 @@ def write_dfu_config(
     try:
         _log("Reset/halt target")
         session.target.reset_and_halt()
-        _program_config_image(session, block, _log)
+        _program_config_image(session, _keep_board_serial(session, block, None, _log), _log)
         _log("Resetting target")
         session.target.reset()
         _log("Done.")

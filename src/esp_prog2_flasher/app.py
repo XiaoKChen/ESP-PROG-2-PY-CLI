@@ -17,8 +17,10 @@ Not here:    USB/serial/SWD access and all flashing logic (flasher.py); the stat
 Invariants:  no flash, erase or provision starts before its wizard's confirm returns "y".
              Flashing the RA4M1 needs a Detect that found a flashable RA4M1. A SOLO port is
              never guessed: the user picks or types it. No write starts while one runs.
-             An RA4M1 unit serial reaches the log and flasher.flash from the job alone: it
-             is never part of the Settings or the saved state.
+             An RA4M1 unit serial reaches flasher.flash from the job alone and is shown only
+             in the session log (the typed one, and flasher.flash naming the one already on
+             the board): it is never part of the Settings or the saved state, whose Recent
+             runs hold flasher's error text, which carries no serial.
 Concurrency: flasher calls run in Textual thread workers (@work(thread=True)); results and
              progress reach the UI only via call_from_thread. Every write and serial read
              runs in the exclusive "flash" worker group, and no new one (nor a Detect) starts
