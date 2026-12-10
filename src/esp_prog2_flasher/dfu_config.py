@@ -14,9 +14,10 @@ build_config_image lays out both for the RA4M1 data flash.
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
              the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout
-             and its offset, the RA4M1 data-flash image that holds block and record, the unit
-             naming scheme a serial is checked against (serial_follows_scheme), and the last
-             bootloader release that does not report the serial (LAST_RELEASE_WITHOUT_SERIAL).
+             and its offset, the RA4M1 data-flash image that holds block and record, the rule
+             a new serial must pass (validate_serial), the unit naming scheme it is checked
+             against (serial_follows_scheme), and the last bootloader release that does not
+             report the serial (LAST_RELEASE_WITHOUT_SERIAL).
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
              text and the decoder's fallback); reading the block off a device (flasher.py);
@@ -112,6 +113,8 @@ SERIAL_RECORD_OFFSET: Final[int] = 0x100  # from the config base (RA4M1: CONFIG_
 SERIAL_RECORD_MAGIC: Final[int] = 0xDF5E71A1
 SERIAL_RECORD_VERSION: Final[int] = 1
 SERIAL_RECORD_SIZE: Final[int] = 44
+# The firmware's SERIAL_RECORD_STR_MAX: the record's own limit, apart from the names'.
+MAX_SERIAL_LEN: Final[int] = 32
 # magic, version, serial_len, reserved.
 _SERIAL_HEADER_FORMAT: Final[str] = "<IBBH"
 _SERIAL_HEADER_SIZE: Final[int] = struct.calcsize(_SERIAL_HEADER_FORMAT)  # 8
@@ -122,6 +125,9 @@ _SERIAL_CRC_COVERAGE: Final[int] = SERIAL_RECORD_SIZE - 4  # 40
 LAST_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
 # The unit naming scheme: letter, digit, "-", three or more digits, "-", letter + "DU".
 SERIAL_SCHEME_EXAMPLE: Final[str] = "A7-1000-IDU"
+# Not part of the contract. The bootloader shows the serial as the USB serial-number string,
+# and Windows ignores a USB serial number that contains a comma.
+_SERIAL_FORBIDDEN_CHAR: Final[str] = ","
 _SERIAL_SCHEME: Final[re.Pattern[str]] = re.compile(r"[A-Z][0-9]-[0-9]{3,}-[A-Z]DU")
 
 # ---------------------------------------------------------------------------
@@ -194,17 +200,15 @@ def boot_ids_for_device(name: str) -> tuple[int, int] | None:
     return DEVICE_CAN_IDS.get(name)
 
 
-def _validate_name(field: str, value: str) -> bytes:
+def _validate_name(field: str, value: str, max_len: int = MAX_STRING_LEN) -> bytes:
     """Return the ASCII bytes of ``value`` after checking it against the contract.
 
     Raises:
-        InvalidNameError: if the name exceeds ``MAX_STRING_LEN`` or contains a
+        InvalidNameError: if the name exceeds ``max_len`` or contains a
             byte outside printable ASCII (0x20..0x7E).
     """
-    if len(value) > MAX_STRING_LEN:
-        raise InvalidNameError(
-            f"{field} must be at most {MAX_STRING_LEN} characters, got {len(value)}"
-        )
+    if len(value) > max_len:
+        raise InvalidNameError(f"{field} must be at most {max_len} characters, got {len(value)}")
     for char in value:
         code = ord(char)
         if code < _MIN_ASCII or code > _MAX_ASCII:
@@ -214,8 +218,8 @@ def _validate_name(field: str, value: str) -> bytes:
     return value.encode("ascii")
 
 
-def _pad(data: bytes) -> bytes:
-    return data + bytes([_PAD_BYTE]) * (MAX_STRING_LEN - len(data))
+def _pad(data: bytes, size: int = MAX_STRING_LEN) -> bytes:
+    return data + bytes([_PAD_BYTE]) * (size - len(data))
 
 
 def _validate_can_id(field: str, value: int) -> int:
@@ -342,16 +346,31 @@ def parse_config_block(data: bytes) -> DfuConfig | None:
     )
 
 
-def validate_serial(serial: str) -> None:
-    """Check a serial text against the record contract: free text, validated like the names.
+def _validate_serial(serial: str) -> bytes:
+    """Return the ASCII bytes of ``serial`` after checking it; see ``validate_serial``."""
+    text = _validate_name("serial", serial, MAX_SERIAL_LEN)
+    if serial != serial.strip(" "):
+        raise InvalidNameError("serial must not start or end with a space")
+    if _SERIAL_FORBIDDEN_CHAR in serial:
+        raise InvalidNameError(
+            "serial must not contain a comma: the bootloader shows it as the USB serial "
+            "number, and Windows ignores a USB serial number that has one"
+        )
+    return text
 
-    An empty serial passes: it is the caller's "no serial" case.
+
+def validate_serial(serial: str) -> None:
+    """Check a serial text this tool is asked to write: the one rule every entry point uses.
+
+    Free text, up to ``MAX_SERIAL_LEN`` printable ASCII characters. An empty serial
+    passes: it is the caller's "no serial" case.
 
     Raises:
-        InvalidNameError: if the serial exceeds ``MAX_STRING_LEN`` or contains a
-            byte outside printable ASCII (0x20..0x7E).
+        InvalidNameError: if the serial exceeds ``MAX_SERIAL_LEN``, contains a byte
+            outside printable ASCII (0x20..0x7E), starts or ends with a space (so text
+            of spaces only is refused too) or contains a comma.
     """
-    _validate_name("serial", serial)
+    _validate_serial(serial)
 
 
 def serial_follows_scheme(serial: str) -> bool:
@@ -368,9 +387,9 @@ def build_serial_record(serial: str) -> bytes:
 
     Raises:
         InvalidNameError: if the serial is empty (no serial means no record, which is
-            the caller's case), longer than ``MAX_STRING_LEN`` or not printable ASCII.
+            the caller's case) or breaks the ``validate_serial`` rule.
     """
-    text = _validate_name("serial", serial)
+    text = _validate_serial(serial)
     if not text:
         raise InvalidNameError("serial must not be empty: write no record for no serial")
     header = struct.pack(
@@ -380,7 +399,7 @@ def build_serial_record(serial: str) -> bytes:
         len(text),
         _SERIAL_RESERVED,
     )
-    body = header + _pad(text)
+    body = header + _pad(text, MAX_SERIAL_LEN)
     assert len(body) == _SERIAL_CRC_COVERAGE  # noqa: S101 — guards the frozen layout.
 
     record = body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
@@ -401,7 +420,7 @@ def parse_serial_record(data: bytes) -> str | None:
     magic, version, serial_len, _reserved = struct.unpack_from(_SERIAL_HEADER_FORMAT, data)
     if magic != SERIAL_RECORD_MAGIC or version != SERIAL_RECORD_VERSION:
         return None
-    if serial_len > MAX_STRING_LEN:
+    if serial_len > MAX_SERIAL_LEN:
         return None
     (stored_crc,) = struct.unpack_from("<I", data, _SERIAL_CRC_COVERAGE)
     if zlib.crc32(data[:_SERIAL_CRC_COVERAGE]) & 0xFFFFFFFF != stored_crc:

@@ -38,6 +38,7 @@ from esp_prog2_flasher.dfu_config import (
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
     MAX_CAN_ID,
+    MAX_SERIAL_LEN,
     MAX_STRING_LEN,
     SERIAL_RECORD_MAGIC,
     SERIAL_RECORD_OFFSET,
@@ -406,7 +407,7 @@ def test_serial_record_layout_invariants() -> None:
 
 @pytest.mark.parametrize(
     "serial",
-    ["A7-000-IDU", "A7-1000-IDU", "A7-999999-ODU", "rig 7", "x", "S" * MAX_STRING_LEN],
+    ["A7-000-IDU", "A7-1000-IDU", "A7-999999-ODU", "rig 7", "x", "S" * MAX_SERIAL_LEN],
 )
 def test_serial_record_round_trips(serial: str) -> None:
     record = build_serial_record(serial)
@@ -437,7 +438,7 @@ _GOOD_RECORD = build_serial_record("A7-000-IDU")
         pytest.param(_expected_record(b"A7-000-IDU", version=0), id="version-0"),
         pytest.param(_expected_record(b"A7-000-IDU", version=2), id="version-2"),
         pytest.param(
-            _expected_record(b"A7-000-IDU", serial_len=MAX_STRING_LEN + 1), id="serial-len-33"
+            _expected_record(b"A7-000-IDU", serial_len=MAX_SERIAL_LEN + 1), id="serial-len-33"
         ),
         pytest.param(_flip_byte(_GOOD_RECORD, SERIAL_RECORD_SIZE - 1), id="bad-crc"),
         pytest.param(_flip_byte(_GOOD_RECORD, 0x08), id="corrupt-serial"),
@@ -456,8 +457,12 @@ def test_serial_record_rejects_an_empty_serial() -> None:
         build_serial_record("")
 
 
+def test_the_serial_limit_is_the_records_own_and_matches_the_firmware() -> None:
+    assert MAX_SERIAL_LEN == 32  # SERIAL_RECORD_STR_MAX in the bootloader's serial_record.h
+
+
 def test_rejects_too_long_serial() -> None:
-    long_serial = "x" * (MAX_STRING_LEN + 1)
+    long_serial = "x" * (MAX_SERIAL_LEN + 1)
     with pytest.raises(InvalidNameError, match="serial"):
         build_serial_record(long_serial)
     with pytest.raises(InvalidNameError, match="serial"):
@@ -476,7 +481,29 @@ def test_rejects_non_ascii_or_nonprintable_serial(bad: str) -> None:
         build_config_image("ok", "ok", serial=bad)
 
 
-@pytest.mark.parametrize("serial", ["", "rig 7", "A7-000-IDU", "S" * MAX_STRING_LEN])
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        (" A7-000-IDU", "must not start or end with a space"),
+        ("A7-000-IDU ", "must not start or end with a space"),
+        (" ", "must not start or end with a space"),
+        ("    ", "must not start or end with a space"),
+        ("A7,000-IDU", "must not contain a comma"),
+        (",", "must not contain a comma"),
+    ],
+    ids=["leading-space", "trailing-space", "one-space", "spaces-only", "comma", "comma-only"],
+)
+def test_rejects_a_serial_with_an_outer_space_or_a_comma(bad: str, reason: str) -> None:
+    # One rule for every entry point: the checker, the record and the image all refuse it.
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        validate_serial(bad)
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        build_serial_record(bad)
+    with pytest.raises(InvalidNameError, match=f"serial {reason}"):
+        build_config_image("ok", "ok", serial=bad)
+
+
+@pytest.mark.parametrize("serial", ["", "rig 7", "A7-000-IDU", "S" * MAX_SERIAL_LEN])
 def test_validate_serial_accepts_free_text_and_blank(serial: str) -> None:
     validate_serial(serial)  # must not raise
 

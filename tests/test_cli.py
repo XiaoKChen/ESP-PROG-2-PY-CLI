@@ -316,14 +316,29 @@ def test_serial_without_a_device_exits_2_and_flashes_nothing(
     )
 
 
-@pytest.mark.parametrize("bad", ["x" * 33, "A7-000-IDÜ"], ids=["too-long", "non-ascii"])
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        ("x" * 33, "serial must be at most 32 characters, got 33"),
+        ("A7-000-IDÜ", "serial must be printable ASCII"),
+        (" A7-000-IDU", "serial must not start or end with a space"),
+        ("A7-000-IDU ", "serial must not start or end with a space"),
+        ("   ", "serial must not start or end with a space"),
+        ("A7,000-IDU", "serial must not contain a comma"),
+    ],
+    ids=["too-long", "non-ascii", "leading-space", "trailing-space", "spaces-only", "comma"],
+)
 def test_an_invalid_serial_is_an_argument_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad: str,
+    reason: str,
 ) -> None:
     with pytest.raises(SystemExit) as exc:
         _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", "--serial", bad])
     assert exc.value.code == 2
-    assert "argument --serial: serial must be" in capsys.readouterr().err
+    assert f"argument --serial: {reason}" in capsys.readouterr().err
 
 
 def test_serial_goes_with_the_bundled_bootloader_too(
@@ -392,6 +407,15 @@ def test_an_invalid_answer_to_the_serial_prompt_exits_2(
         _run_flash(monkeypatch, tmp_path, [], answers=["", "1", "x" * 33])
     assert exc.value.code == 2
     assert capsys.readouterr().err.startswith("Invalid serial: serial must be at most 32")
+
+
+def test_a_comma_in_the_answer_to_the_serial_prompt_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, [], answers=["", "1", "A7,000-IDU"])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.startswith("Invalid serial: serial must not contain a comma")
 
 
 def test_flash_solo_rejects_an_unknown_board(capsys: pytest.CaptureFixture[str]) -> None:

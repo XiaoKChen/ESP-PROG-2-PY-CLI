@@ -652,7 +652,7 @@ def test_serial_step_starts_blank_and_validates_like_the_names() -> None:
     assert step.validate is not None
     assert step.validate("", {}) is None
     assert step.validate("rig 7", {}) is None  # off-scheme is allowed
-    for bad in ("x" * 33, "A7-000-IDÜ"):
+    for bad in ("x" * 33, "A7-000-IDÜ", " A7-000-IDU", "A7-000-IDU ", "A7,000-IDU"):
         error = step.validate(bad, {})
         assert error is not None and error.startswith("Invalid serial: ")
 
