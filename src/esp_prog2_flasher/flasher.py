@@ -32,12 +32,18 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              The node cancfg read and provision paths follow the same rule: no-reset steps,
              then the watchdog-reset chip-id call.
              Before its first esptool call each node path (read, provision, SOLO flash)
-             checks the chosen port once: a USB serial of 12 bare hex digits is the board's
-             running firmware, so it gets a 1200-baud touch and every esptool call, the
-             final reset included, runs on the 303A:1001 port whose serial is the same MAC
-             with colons. The board is followed only by its own MAC, never by VID:PID; any
-             other port is used as given. If that ROM port does not appear in time, the
-             call fails before esptool runs, telling the user to hold BOOT.
+             checks the chosen port once. It is the board's running firmware when its USB
+             serial is 12 bare hex digits (the MAC), or when it is an Espressif (303A) port
+             whose USB serial is anything else but a ROM port's MAC with colons: an updater
+             that knows the unit serial record reports that serial instead of the MAC. A
+             running board gets a 1200-baud touch, and every esptool call, the final reset
+             included, runs on the 303A:1001 ROM port it comes back as. A MAC is followed
+             only to the port whose serial is the same MAC with colons, never by VID:PID.
+             A unit serial does not tell the MAC, so that board is followed to the one
+             303A:1001 port that was not listed before the touch; two new ones fail, since
+             the board cannot be told apart. Any other port is used as given. If the ROM
+             port does not appear in time, the call fails before esptool runs, telling the
+             user to hold BOOT.
              A SOLO flash validates the manifest, the app image and the cancfg image before its
              first esptool call; every esptool step but the last keeps the chip in download mode
              (--after no-reset); a separate final chip-id call reboots the board with
@@ -47,18 +53,33 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              record v2 is written only where the updater reads it: by flash_solo when the
              bundle's version is at least PROFILE_V2_MIN_BUNDLE_VERSION, by provision_node
              when the node already holds a valid v2 record; v1 everywhere else.
-             A new unit serial is written only by flash and only together with the config
-             block (both sit in one data-flash erase block), and not yet on the ESP32 paths.
-             Every RA4M1 config write (flash, write_dfu_config) replaces that whole erase
-             block, so it first reads the record already there and, given no new serial,
-             writes a valid one back unchanged: a serial is replaced, never silently erased,
-             and nothing here clears one. A record that cannot be read or is not valid
-             counts as none. No error message carries a serial or the bytes of the image:
-             the TUI saves error text in its state file.
+             A new unit serial is written only together with the config block: on the RA4M1
+             by flash (both sit in one data-flash erase block), on an ESP32-S3 board by
+             provision_node and flash_solo (both sit in the 4 KB cancfg sector esptool
+             erases). Every config write (flash, write_dfu_config, provision_node,
+             flash_solo) replaces that whole erase block or sector, so it first reads the
+             record already there and, given no new serial, writes a valid one back
+             unchanged (_serial_record_to_write, one rule for both targets): a serial is
+             replaced, never silently erased, and nothing here clears one. A record that
+             is not valid counts as none. One that cannot be read differs by target, on
+             purpose. On the RA4M1 it counts as none: the SWD read runs in the pyOCD
+             session that has just programmed the bootloader, and the flash goes on. On an
+             ESP32-S3 board the read is retried once; still failing, the write stops
+             before anything is erased, unless a new serial is given, which replaces the
+             record anyway (one warning). provision_node with a profile fails on its first
+             failed read, which also tells it the node's board-profile record version.
+             When a step fails between the first erase and the verified read-back of an
+             ESP32-S3 write that was keeping the board's serial, the log names that serial
+             to write back. No error message carries a unit serial or the bytes of the
+             image, and none about reaching download mode carries a board's USB serial or
+             MAC: the TUI saves error text in its state file. Those reach the log callback
+             only.
 Concurrency: calls block until hardware I/O finishes; progress and log callbacks fire on the
              calling thread, so the TUI runs these functions in worker threads.
 Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also when a running
-             board never reaches ROM download mode or when the target's memory map does not
+             board never reaches ROM download mode, when several boards reach it at once,
+             when an ESP32-S3 board's unit serial record cannot be read and no new serial
+             replaces it, or when the target's memory map does not
              put the RA4M1 metadata block in one 2 KB flash sector; BundleError for a bad,
              missing or unfetchable SOLO bundle); FileNotFoundError for a missing image;
              AppRangeError for an empty RA4M1 app image or an address or size outside the
@@ -67,6 +88,7 @@ Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also 
              before any hardware is touched;
              InvalidNameError/InvalidCanIdError from dfu_config and InvalidProfileError from
              board_profile are raised before any hardware is touched.
+             Warnings that do not stop a write are log lines starting "WARNING:".
 Depends on:  dfu_config.py, board_profile.py; pyocd, esptool, pyserial, intelhex and
              truststore, all imported lazily so importing this module never blocks on USB; the
              GitHub CLI (gh) on PATH, only for fetch_solo_bundle.
@@ -96,13 +118,26 @@ import time
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
-from .dfu_config import DEFAULT_MANUFACTURER, LAST_RELEASE_WITHOUT_SERIAL
+from .dfu_config import (
+    BLOCK_SIZE,
+    DEFAULT_MANUFACTURER,
+    LAST_ESP32_RELEASE_WITHOUT_SERIAL,
+    LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
+    NODE_USB_SERIAL_MAX_LEN,
+    SERIAL_RECORD_OFFSET,
+    SERIAL_RECORD_SIZE,
+    build_config_block,
+    build_serial_record,
+    parse_serial_record,
+    validate_serial,
+    with_serial_record,
+)
 
 if TYPE_CHECKING:
     from intelhex import IntelHex
@@ -188,6 +223,9 @@ _PARTITION_ENTRY_SIZE: Final[int] = struct.calcsize(_PARTITION_ENTRY_FORMAT)  # 
 _PARTITION_ENTRY_MAGIC: Final[bytes] = b"\xaa\x50"  # u16 0x50AA little-endian
 _PARTITION_MD5_MAGIC: Final[bytes] = b"\xeb\xeb"  # optional MD5 entry ends the table
 _PARTITION_END_MAGIC: Final[bytes] = b"\xff\xff"  # erased flash ends the table
+# One read of a cancfg partition's start covers the v2 block, the board-profile record and
+# the unit serial record.
+_CANCFG_HEAD_SIZE: Final[int] = SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE
 
 # A SOLO board running its app or updater (v1.2.1+) has no DTR/RTS reset circuit, so esptool
 # cannot reset it into ROM download mode; its firmware restarts into it on a 1200-baud touch.
@@ -196,9 +234,11 @@ _PARTITION_END_MAGIC: Final[bytes] = b"\xff\xff"  # erased flash ends the table
 NODE_TOUCH_BAUD: Final[int] = 1200
 NODE_ROM_PORT_TIMEOUT_S: Final[float] = 10.0
 NODE_ROM_PORT_POLL_S: Final[float] = 0.5
-# The running firmware's USB serial is the MAC as 12 bare hex digits (94A990F0DB1C); the
-# ROM download port's is the same MAC with colons (94:A9:90:F0:DB:1C).
-_RUNNING_FIRMWARE_SERIAL: Final[re.Pattern[str]] = re.compile(r"[0-9A-Fa-f]{12}")
+# The running firmware's USB serial is the MAC as 12 bare hex digits (94A990F0DB1C), or the
+# board's unit serial from an updater that knows its record; the ROM download port's is
+# always the MAC with colons (94:A9:90:F0:DB:1C).
+_BARE_MAC_SERIAL: Final[re.Pattern[str]] = re.compile(r"[0-9A-Fa-f]{12}")
+_ROM_PORT_SERIAL: Final[re.Pattern[str]] = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
 _DOWNLOAD_MODE_HINT: Final[str] = (
     "Hold BOOT while plugging in or resetting the board, then rerun with the new "
     "download-mode port; it has a different COM number."
@@ -522,7 +562,7 @@ def flash(
             if serial:
                 _log(
                     "The unit serial is reported only by bootloaders that know its record "
-                    f"(C RA4M1 after {LAST_RELEASE_WITHOUT_SERIAL}); older ones ignore it."
+                    f"(C RA4M1 after {LAST_RA4M1_RELEASE_WITHOUT_SERIAL}); older ones ignore it."
                 )
         _log("Resetting target")
         session.target.reset()
@@ -810,8 +850,8 @@ def _enable_data_flash_reads(session: Session) -> None:
     time.sleep(0.001)  # generously covers the 6 us tDSTOP requirement.
 
 
-def _read_serial_record(session: Session, log: LogCallback) -> bytes:
-    """Read the unit serial record's bytes off the board, or ``b""`` when the read fails.
+def _read_serial_record(session: Session, log: LogCallback) -> bytes | None:
+    """Read the unit serial record's bytes off the board, or ``None`` when the read fails.
 
     A failed read never raises: it must not abort the flash it is part of.
     """
@@ -829,31 +869,58 @@ def _read_serial_record(session: Session, log: LogCallback) -> bytes:
     except exceptions.Error:
         logger.warning("reading the unit serial record failed", exc_info=True)
         log("Could not read the unit serial record on the board: treating it as having none.")
-        return b""
+        return None
+
+
+def _serial_record_to_write(
+    board_record: bytes | None, serial: str | None, log: LogCallback | None
+) -> bytes | None:
+    """Return the unit serial record a config write carries, or ``None`` for none.
+
+    The one keep-or-replace rule of every config write, RA4M1 and ESP32-S3 alike; only the
+    read that fetches ``board_record`` is per target. The write erases the record's whole
+    erase block or sector, so ``board_record`` is the ``SERIAL_RECORD_SIZE`` bytes read at
+    the record's offset first, or ``None`` when that read failed. Given no new ``serial``
+    (``None`` or ``""``), a valid record is returned exactly as read; a new ``serial``
+    replaces it. Anything else there counts as none: no record, an invalid one, or what a
+    blank or stock board holds at that offset, which is no record without the magic and a
+    matching CRC32.
+
+    A failed read (``None``) counts as none here as well, and the targets differ, on
+    purpose, in when they let it get this far. The RA4M1 path always does
+    (``_read_serial_record``): its read is an SWD read in the pyOCD session that has just
+    programmed the bootloader, and must not abort that flash. The ESP32-S3 paths do only
+    with a new serial, and otherwise stop before their first erase
+    (``_read_cancfg_head_to_keep_serial``).
+
+    The serial on the board is device text, so both log lines show it in double quotes: a
+    record holding the text ``none``, or a space at either end, stays recognisable.
+    """
+    board_serial = parse_serial_record(board_record) if board_record is not None else None
+    if not serial:
+        if board_record is None or board_serial is None:
+            return None
+        if log is not None:
+            log(f'Keeping the unit serial already on the board: "{board_serial}"')
+        return board_record
+    if board_serial is not None and board_serial != serial and log is not None:
+        log(f'The new unit serial replaces the one already on the board: "{board_serial}"')
+    return build_serial_record(serial)
 
 
 def _keep_board_serial(
     session: Session, image: bytes, serial: str | None, log: LogCallback
 ) -> bytes:
-    """Return ``image`` with the unit serial record already on the board kept in it.
+    """Return the config image to write: ``image``'s block, then the record the write carries.
 
-    The config image replaces its whole data-flash erase block, the record included. So
-    the record is read first: given no new ``serial``, a valid one is laid out after the
-    block exactly as read, and a new ``serial`` replaces it. A record that cannot be read
-    or does not decode counts as none, and ``image`` comes back unchanged.
+    The config image replaces its whole data-flash erase block, the unit serial record
+    included. So the record on the board is read first, and ``_serial_record_to_write``
+    picks what follows the block: that record exactly as read, the one for a new
+    ``serial``, or nothing. A record that cannot be read counts as none here.
     """
-    from .dfu_config import parse_serial_record, with_serial_record
-
-    record = _read_serial_record(session, log)
-    board_serial = parse_serial_record(record)
-    if board_serial is None:
-        return image
-    if not serial:
-        log(f"Keeping the unit serial already on the board: {board_serial}")
-        return with_serial_record(image, record)
-    if board_serial != serial:
-        log(f"The new unit serial replaces the one already on the board: {board_serial}")
-    return image
+    record = _serial_record_to_write(_read_serial_record(session, log), serial, log)
+    block = image[:BLOCK_SIZE]
+    return block if record is None else with_serial_record(block, record)
 
 
 def _program_config_image(session: Session, image: bytes, log: LogCallback) -> None:
@@ -897,8 +964,6 @@ def write_dfu_config(
     already on the board is kept, as in ``flash``: its record is written back after
     the block.
     """
-    from .dfu_config import build_config_block
-
     block = build_config_block(manufacturer, product)
 
     def _log(msg: str) -> None:
@@ -1199,37 +1264,63 @@ def _enter_node_download_mode(
 ) -> str:
     """Return the port esptool should use for the board on ``port``.
 
-    A port whose USB serial is a bare 12-hex-digit MAC is the board's running app or
-    updater: it gets a 1200-baud touch, and the board is followed, by that MAC only, to the
-    303A:1001 ROM download port whose serial is the same MAC with colons. Any other port
-    (already the ROM port, no serial, not a MAC, not listed) is returned unchanged.
+    A port that is the board's running app or updater gets a 1200-baud touch, and the
+    board is followed to the 303A:1001 ROM download port it restarts as. Two kinds of port
+    are running firmware:
+
+    - One whose USB serial is a bare 12-hex-digit MAC: any updater up to
+      ``LAST_ESP32_RELEASE_WITHOUT_SERIAL``, and a newer one on a board with no unit
+      serial. It is followed, by that MAC only, to the ROM port whose serial is the same
+      MAC with colons.
+    - An Espressif (303A) port with any other USB serial that is not a ROM port's MAC with
+      colons: a newer updater reports the board's unit serial there. The ROM port still
+      reports the MAC, which the unit serial does not tell, so the board is followed to
+      the one 303A:1001 port that was not in the listing taken before the touch.
+
+    Any other port (already the ROM port, no USB serial, not listed, not an Espressif
+    device) is returned unchanged.
 
     Raises:
-        FlashFailedError: no matching ROM port appeared within NODE_ROM_PORT_TIMEOUT_S.
+        FlashFailedError: no ROM port for the board appeared within
+            NODE_ROM_PORT_TIMEOUT_S, or several new ROM ports appeared at once, so the
+            board cannot be told apart. Neither message carries a USB serial or a MAC:
+            those go to ``log`` only.
     """
-    listed = next((info for info in list_ports() if info.device == port), None)
+    before = list_ports()
+    listed = next((info for info in before if info.device == port), None)
     if listed is None or listed.serial_number is None:
         return port
-    mac = listed.serial_number
-    if not _RUNNING_FIRMWARE_SERIAL.fullmatch(mac):
+    usb_serial = listed.serial_number
+    rom_serial: str | None = None
+    if _BARE_MAC_SERIAL.fullmatch(usb_serial):
+        rom_serial = ":".join(usb_serial[i : i + 2] for i in range(0, 12, 2)).upper()
+    elif listed.vid != ESP_PROG_VID or _ROM_PORT_SERIAL.fullmatch(usb_serial):
         return port
-    rom_serial = ":".join(mac[i : i + 2] for i in range(0, len(mac), 2)).upper()
+    # The same COM name can come back as another device, so a port is its name and serial.
+    listed_before = {(info.device, info.serial_number) for info in before}
     if log:
-        log(f"{port} is running firmware (USB serial {mac}); sending a 1200-baud touch")
+        log(f"{port} is running firmware (USB serial {usb_serial}); sending a 1200-baud touch")
     touch(port)
     deadline = clock() + NODE_ROM_PORT_TIMEOUT_S
     while True:
-        for info in list_ports():
-            serial_number = (info.serial_number or "").upper()
-            if info.is_download_mode_candidate and serial_number == rom_serial:
-                if log:
-                    log(f"{port} -> ROM download port {info.device}")
-                return info.device
+        rom_ports = [info for info in list_ports() if info.is_download_mode_candidate]
+        if rom_serial is not None:
+            found = [p for p in rom_ports if (p.serial_number or "").upper() == rom_serial][:1]
+        else:
+            found = [p for p in rom_ports if (p.device, p.serial_number) not in listed_before]
+        if len(found) > 1:
+            raise FlashFailedError(
+                f"Several boards entered ROM download mode at once, so the one on {port} "
+                "cannot be told apart. Connect one board only, then rerun."
+            )
+        if found:
+            if log:
+                log(f"{port} -> ROM download port {found[0].device}")
+            return found[0].device
         if clock() >= deadline:
             raise FlashFailedError(
-                f"{port} did not restart into ROM download mode: no 303A:1001 port with USB "
-                f"serial {rom_serial} appeared within {NODE_ROM_PORT_TIMEOUT_S:g} s. "
-                f"{_DOWNLOAD_MODE_HINT}"
+                f"{port} did not restart into ROM download mode: its 303A:1001 port did not "
+                f"appear within {NODE_ROM_PORT_TIMEOUT_S:g} s. {_DOWNLOAD_MODE_HINT}"
             )
         sleep(NODE_ROM_PORT_POLL_S)
 
@@ -1311,6 +1402,106 @@ def _node_cancfg_offset(
     return offset
 
 
+def _read_cancfg_head(
+    port: str, baud: int, offset: int, log: LogCallback | None, runner: EsptoolRunner
+) -> bytes:
+    """Read the start of a cancfg partition: the v2 block and both records after it."""
+    return _read_node_flash(port, baud, offset, _CANCFG_HEAD_SIZE, log, runner, after="no-reset")
+
+
+def _read_cancfg_head_to_keep_serial(
+    port: str,
+    baud: int,
+    offset: int,
+    serial: str | None,
+    log: LogCallback | None,
+    runner: EsptoolRunner,
+) -> bytes | None:
+    """Read the start of cancfg for a unit serial record to keep, before a write erases it.
+
+    A failed read is retried once. Still failing with no new ``serial``, it raises: the
+    write would erase a serial this run could not see, and nothing has been erased yet, so
+    stopping is safe. With a new ``serial`` the record is replaced anyway, so it warns and
+    returns ``None``.
+
+    Raises:
+        FlashFailedError: both reads failed and no new serial was given.
+    """
+    try:
+        return _read_cancfg_head(port, baud, offset, log, runner)
+    except FlashFailedError:
+        logger.warning("reading the unit serial record failed; retrying once", exc_info=True)
+        if log:
+            log("Could not read the unit serial record on the board; reading it once more.")
+    try:
+        return _read_cancfg_head(port, baud, offset, log, runner)
+    except FlashFailedError as exc:
+        if not serial:
+            raise FlashFailedError(
+                "The unit serial record on the board could not be read, so a serial already "
+                "on the board would be erased; nothing was erased or written. Rerun, or give "
+                f"a unit serial (--serial) to write one regardless. The read failed: {exc}"
+            ) from exc
+        logger.warning("reading the unit serial record failed twice", exc_info=True)
+        if log:
+            log(
+                "WARNING: could not read the unit serial record on the board; the new unit "
+                "serial is written regardless and replaces any serial already there"
+            )
+        return None
+
+
+def _serial_record_in(cancfg_head: bytes | None) -> bytes | None:
+    """The bytes at the unit serial record's offset of a cancfg read, ``None`` for no read."""
+    if cancfg_head is None:
+        return None
+    return cancfg_head[SERIAL_RECORD_OFFSET : SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE]
+
+
+def _log_node_serial_notes(serial: str | None, log: LogCallback | None) -> None:
+    """Say which updaters report a new unit serial, and warn when USB will not show all of it.
+
+    Both depend on the new ``serial`` alone, so they are logged before the board is touched.
+    """
+    if not serial or log is None:
+        return
+    log(
+        "The unit serial is reported by ESP32 updaters newer than "
+        f"{LAST_ESP32_RELEASE_WITHOUT_SERIAL}; older ones ignore it."
+    )
+    cut = len(serial) - NODE_USB_SERIAL_MAX_LEN
+    if cut > 0:
+        log(
+            f"WARNING: the unit serial has {len(serial)} characters and the updater's USB "
+            f"serial number carries only the first {NODE_USB_SERIAL_MAX_LEN}, so the last "
+            f"{cut} character{'s' if cut > 1 else ''} will be missing there; CAN reports "
+            f"all {len(serial)}"
+        )
+
+
+@contextlib.contextmanager
+def _naming_a_kept_serial_on_failure(
+    serial_record: bytes | None, serial: str | None, log: LogCallback | None
+) -> Iterator[None]:
+    """Wrap a cancfg write from its first erase to its verified read-back.
+
+    When a step in it fails while the write was keeping the board's own unit serial (no
+    new ``serial``, a ``serial_record`` read off the board), that serial may already be
+    erased, and only this run knew it. So the log names it, to be written back; the
+    exception passes on unchanged and never carries it.
+    """
+    try:
+        yield
+    except Exception:
+        kept = parse_serial_record(serial_record) if serial_record and not serial else None
+        if kept is not None and log is not None:
+            log(
+                "WARNING: this write failed after its erase began, so the unit serial the "
+                f'board held may be gone; rerun with --serial "{kept}" to write it back'
+            )
+        raise
+
+
 def provision_node(
     port: str,
     manufacturer: str,
@@ -1321,6 +1512,7 @@ def provision_node(
     progress: ProgressCallback | None = None,
     log: LogCallback | None = None,
     profile: BoardProfile | None = None,
+    serial: str | None = None,
     runner: EsptoolRunner = _run_esptool,
     enter_download_mode: DownloadModeEntry = _enter_node_download_mode,
 ) -> None:
@@ -1331,74 +1523,107 @@ def provision_node(
     the full 4 KB cancfg image (board_profile.build_cancfg_image); the block's names
     and IDs still come from the arguments. The record is written as v2 only when the
     node already holds a valid v2 record (so its updater reads v2); otherwise as v1, since
-    an older updater rejects v2 and falls back to its default TWAI pins. After writing,
-    everything written is read back and compared byte-for-byte. Before the first esptool
-    call, a board running its firmware is moved to its ROM download port
+    an older updater rejects v2 and falls back to its default TWAI pins.
+
+    A ``serial`` (this board's text) adds the unit serial record at
+    ``dfu_config.SERIAL_RECORD_OFFSET``. The write erases the whole cancfg sector, so the
+    start of cancfg is read first: with no ``serial`` (``None`` or ``""``) a valid record
+    already there is written back byte for byte, and a new serial replaces it. Nothing
+    clears a serial. Without a profile, and with no record to write or keep, the image is
+    the 80-byte block alone.
+
+    That read failing is handled by what it is needed for. With a profile it raises
+    ``FlashFailedError`` at once: the read also tells the node's board-profile record
+    version, and guessing v1 could drop the board's safe holds. Without a profile it is
+    retried once; still failing, it raises ``FlashFailedError`` before anything is erased
+    when no ``serial`` is given (a serial on the board would be lost unseen), and with a
+    ``serial`` it logs a warning and writes, since the record is replaced anyway.
+
+    Without a profile the write also erases a board-profile record the node holds (the
+    sector is erased whole and only the block and the unit serial record are written
+    back), so the updater falls back to its default pins with no safe holds; a valid one
+    found by the read is named in a warning first.
+
+    If the write or its read-back fails while a serial already on the board was being
+    kept, the log names that serial, so it can be written back with ``serial``.
+
+    After writing, everything written is read back and compared byte-for-byte. Before the
+    first esptool call, a board running its firmware is moved to its ROM download port
     (_enter_node_download_mode), which every esptool call then uses. Every esptool step runs
     with ``--after no-reset`` (a hard reset would drop the USB port mid-sequence); once
     the read-back matches, a final watchdog-reset ``chip-id`` call reboots the board.
 
     Raises:
-        InvalidNameError, InvalidCanIdError, InvalidProfileError: bad names/IDs or a
-            bad profile record, before any hardware I/O.
+        InvalidNameError, InvalidCanIdError, InvalidProfileError: bad names/IDs, a bad
+            serial or a bad profile record, before any hardware I/O.
         FlasherError: a valid partition table without a cancfg partition.
-        FlashFailedError: the board did not reach download mode, esptool failed, or the
-            read-back differs from the block.
+        FlashFailedError: the board did not reach download mode, esptool failed, the
+            start of cancfg could not be read (with a profile; without one only when no
+            ``serial`` replaces the record), or the read-back differs from what was
+            written.
     """
     from .board_profile import (
-        PROFILE_RECORD_MAX_SIZE,
         PROFILE_RECORD_OFFSET,
         PROFILE_VERSION_V1,
         PROFILE_VERSION_V2,
         build_cancfg_image,
+        parse_profile_record,
         profile_record_version,
     )
-    from .dfu_config import build_config_block
 
-    # Fail fast on bad names/IDs and on either record before touching hardware.
+    # Fail fast on bad names/IDs, a bad serial and on either record before touching hardware.
     block = build_config_block(manufacturer, product, boot_cmd_id, boot_reply_id)
+    validate_serial(serial or "")
     if profile is not None:
         for candidate in (PROFILE_VERSION_V1, PROFILE_VERSION_V2):
             build_cancfg_image(block, profile.record_for(candidate), candidate)
+    _log_node_serial_notes(serial, log)
     port = enter_download_mode(port, log)
     offset = _node_cancfg_offset(port, baud, log, runner)
     if profile is not None:
-        current = _read_node_flash(
-            port,
-            baud,
-            offset,
-            PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE,
-            log,
-            runner,
-            after="no-reset",
-        )
+        # A failed read stays an error here: it also tells the node's record version.
+        current = _read_cancfg_head(port, baud, offset, log, runner)
+        serial_record = _serial_record_to_write(_serial_record_in(current), serial, log)
         version = profile_record_version(current[PROFILE_RECORD_OFFSET:]) or PROFILE_VERSION_V1
         if log:
             held = "a v2" if version == PROFILE_VERSION_V2 else "no v2"
             log(f"Writing board-profile record v{version} (the node holds {held} record)")
-        block = build_cancfg_image(block, profile.record_for(version), version)
+        image = build_cancfg_image(block, profile.record_for(version), version, serial_record)
+    else:
+        head = _read_cancfg_head_to_keep_serial(port, baud, offset, serial, log, runner)
+        serial_record = _serial_record_to_write(_serial_record_in(head), serial, log)
+        image = block if serial_record is None else with_serial_record(block, serial_record)
+        profile_on_board = b"" if head is None else head[PROFILE_RECORD_OFFSET:]
+        if log and parse_profile_record(profile_on_board) is not None:
+            log(
+                "WARNING: this write erases the board-profile record on the board (its TWAI "
+                "pins and safe pin holds); the updater will use its defaults"
+            )
 
     if log:
-        log(f"Writing DFU config block ({len(block)} bytes) @ 0x{offset:X}")
-    with tempfile.TemporaryDirectory() as tmp:
-        block_path = Path(tmp) / "cancfg.bin"
-        block_path.write_bytes(block)
-        _run_node_esptool(
-            port,
-            baud,
-            ["write-flash", f"0x{offset:X}", str(block_path)],
-            log,
-            progress,
-            runner,
-            after="no-reset",
-        )
+        content = "DFU config block and unit serial record" if serial_record else "DFU config block"
+        log(f"Writing {content} ({len(image)} bytes) @ 0x{offset:X}")
+    with _naming_a_kept_serial_on_failure(serial_record, serial, log):
+        with tempfile.TemporaryDirectory() as tmp:
+            image_path = Path(tmp) / "cancfg.bin"
+            image_path.write_bytes(image)
+            _run_node_esptool(
+                port,
+                baud,
+                ["write-flash", f"0x{offset:X}", str(image_path)],
+                log,
+                progress,
+                runner,
+                after="no-reset",
+            )
 
-    readback = _read_node_flash(port, baud, offset, len(block), log, runner, after="no-reset")
-    if readback != block:
-        raise FlashFailedError(
-            f"Node config read-back mismatch at 0x{offset:X}: "
-            f"wrote {block.hex()}, read {readback.hex()}"
-        )
+        readback = _read_node_flash(port, baud, offset, len(image), log, runner, after="no-reset")
+        if readback != image:
+            # Never the bytes themselves: they hold the unit serial (see the module Invariants).
+            raise FlashFailedError(
+                f"Node config read-back mismatch at 0x{offset:X}: first difference at "
+                f"+0x{_first_difference(image, readback):X} ({len(image)} bytes written)"
+            )
     if log:
         log("Node config verified.")
     _reboot_node_board(port, log, runner)
@@ -1406,10 +1631,14 @@ def provision_node(
 
 @dataclass(frozen=True, slots=True)
 class NodeConfig:
-    """What a node's cancfg partition decodes to; ``None`` parts are unprovisioned or invalid."""
+    """What a node's cancfg partition decodes to; ``None`` parts are unprovisioned or invalid.
+
+    ``serial`` is the unit serial text, ``None`` when the node holds no valid record.
+    """
 
     config: DfuConfig | None
     profile: ProfileRecord | None
+    serial: str | None = None
 
 
 def read_node_config(
@@ -1419,11 +1648,12 @@ def read_node_config(
     runner: EsptoolRunner = _run_esptool,
     enter_download_mode: DownloadModeEntry = _enter_node_download_mode,
 ) -> NodeConfig:
-    """Read and decode the DFU config block and board-profile record of a node's cancfg partition.
+    """Read and decode a node's cancfg: DFU config block, board-profile record, unit serial.
 
     A ``None`` config means the block is unprovisioned or invalid — the node then
     uses its defaults (0x79E/0x79F, empty name). A ``None`` profile means the
-    updater falls back to ``DEFAULT_PROFILE_RECORD``. Both parts come from one read.
+    updater falls back to ``DEFAULT_PROFILE_RECORD``. A ``None`` serial means no valid
+    unit serial record. All three parts come from one read.
     A board running its firmware is first moved to its ROM download port
     (_enter_node_download_mode). Every esptool step runs with ``--after no-reset``; a final
     watchdog-reset ``chip-id`` call then reboots the board.
@@ -1432,23 +1662,17 @@ def read_node_config(
         FlasherError: a valid partition table without a cancfg partition.
         FlashFailedError: the board did not reach download mode, or esptool failed.
     """
-    from .board_profile import PROFILE_RECORD_MAX_SIZE, PROFILE_RECORD_OFFSET, parse_profile_record
-    from .dfu_config import BLOCK_SIZE, parse_config_block
+    from .board_profile import PROFILE_RECORD_OFFSET, parse_profile_record
+    from .dfu_config import parse_config_block
 
     port = enter_download_mode(port, log)
     offset = _node_cancfg_offset(port, baud, log, runner)
-    data = _read_node_flash(
-        port,
-        baud,
-        offset,
-        PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE,
-        log,
-        runner,
-        after="no-reset",
-    )
+    data = _read_cancfg_head(port, baud, offset, log, runner)
     _reboot_node_board(port, log, runner)
     return NodeConfig(
-        parse_config_block(data[:BLOCK_SIZE]), parse_profile_record(data[PROFILE_RECORD_OFFSET:])
+        parse_config_block(data[:BLOCK_SIZE]),
+        parse_profile_record(data[PROFILE_RECORD_OFFSET:]),
+        parse_serial_record(data[SERIAL_RECORD_OFFSET:]),
     )
 
 
@@ -1733,6 +1957,7 @@ def flash_solo(
     baud: int = DEFAULT_BAUD_RATE,
     progress: ProgressCallback | None = None,
     log: LogCallback | None = None,
+    serial: str | None = None,
     runner: EsptoolRunner = _run_esptool,
     enter_download_mode: DownloadModeEntry = _enter_node_download_mode,
 ) -> None:
@@ -1740,30 +1965,42 @@ def flash_solo(
 
     Steps, over the board's own USB port:
 
-    1. With ``migrate_stock``, or always for a layout in STOCK_MIGRATION_LAYOUTS
+    1. Read the start of cancfg at 0x11000 for a unit serial record already on the
+       board. An invalid record, or whatever a blank or stock board holds there, counts
+       as no serial. A failed read is retried once; still failing, the flash stops here,
+       before anything is erased, when no ``serial`` is given (a serial on the board
+       would be lost unseen), and with a ``serial`` it logs a warning and goes on, since
+       the record is replaced anyway.
+    2. With ``migrate_stock``, or always for a layout in STOCK_MIGRATION_LAYOUTS
        (node-16MB), erase 0x10000..0x1FFFF (a stock Arduino app's leftovers).
-    2. One ``write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`` of the
+    3. One ``write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`` of the
        bootloader, the layout's partition table, the blank otadata, the CAN updater at
        the layout's ``factory`` offset and the board's cancfg image (v2 block + profile
        record, 4 KB) at 0x11000. The record is v2 when the bundle reads it
        (bundle_profile_version), else the preset's v1 record, with a warning when that
-       drops the preset's v2-only safe holds or I2C safe writes.
-    3. Read cancfg back and compare it byte-for-byte.
-    4. With ``app``, write it at ``ota_0`` plus an otadata image selecting ota_0;
+       drops the preset's v2-only safe holds or I2C safe writes. The image also holds
+       the unit serial record: the one for ``serial`` (this board's text), or with no
+       ``serial`` (``None`` or ``""``) the valid one read in step 1, byte for byte.
+       Nothing clears a serial.
+    4. Read cancfg back and compare it byte-for-byte.
+    5. With ``app``, write it at ``ota_0`` plus an otadata image selecting ota_0;
        without it the board boots the CAN updater.
 
     Every step runs with ``--after no-reset``; a final ``chip-id`` call then reboots the
     board with ``--after watchdog-reset`` and its exit code is ignored. Everything is
     validated before the first esptool call; then a board running its firmware is moved to
-    its ROM download port (_enter_node_download_mode), which every step uses.
+    its ROM download port (_enter_node_download_mode), which every step uses. If a step
+    from the first erase to the cancfg read-back fails while a serial already on the board
+    was being kept, the log names that serial, so it can be written back with ``serial``.
 
     Raises:
         BundleError: the bundle is invalid or lacks the profile's layout.
         FileNotFoundError, FlasherError: ``app`` is missing, not an ESP image, or larger
             than the layout's ota_0 slot.
-        InvalidNameError: ``manufacturer`` violates the block contract.
-        FlashFailedError: the board did not reach download mode, esptool failed, or the
-            cancfg read-back differs.
+        InvalidNameError: ``manufacturer`` or ``serial`` violates its contract.
+        FlashFailedError: the board did not reach download mode, esptool failed, the
+            start of cancfg could not be read and no ``serial`` replaces the record, or
+            the cancfg read-back differs.
     """
     from .board_profile import build_cancfg_image
 
@@ -1782,12 +2019,15 @@ def flash_solo(
     app_path = _checked_app_image(app, profile.app_slot_size) if app is not None else None
     record_version = bundle_profile_version(bundle.version)
     record = profile.record_for(record_version)
-    cancfg = build_cancfg_image(profile.config_block(manufacturer), record, record_version)
+    block = profile.config_block(manufacturer)
+    cancfg = build_cancfg_image(block, record, record_version)
+    validate_serial(serial or "")
 
     def _log(msg: str) -> None:
         if log is not None:
             log(msg)
 
+    _log_node_serial_notes(serial, log)
     port = enter_download_mode(port, log)
     _log(f"Flashing {profile.product} ({profile.layout}, bundle {bundle.version}) on {port}")
     _log(f"Board-profile record v{record_version}")
@@ -1798,65 +2038,71 @@ def flash_solo(
             f"{profile.product} gets its v1 record without its early safe holds and I2C "
             f"safe writes; use bundle {minimum} or later for them"
         )
+    # Before the first erase or write: both wipe a unit serial record already on the board.
+    board_cancfg = _read_cancfg_head_to_keep_serial(port, baud, layout.cancfg, serial, log, runner)
+    serial_record = _serial_record_to_write(_serial_record_in(board_cancfg), serial, log)
+    if serial_record is not None:
+        cancfg = build_cancfg_image(block, record, record_version, serial_record)
     with tempfile.TemporaryDirectory() as tmp:
         cancfg_path = Path(tmp) / "cancfg.bin"
         cancfg_path.write_bytes(cancfg)
-        if migrate_stock or profile.always_migrates_stock:
-            _log("Erasing the stock layout's leftovers")
+        with _naming_a_kept_serial_on_failure(serial_record, serial, log):
+            if migrate_stock or profile.always_migrates_stock:
+                _log("Erasing the stock layout's leftovers")
+                _run_node_esptool(
+                    port,
+                    baud,
+                    [
+                        "erase-region",
+                        f"0x{STOCK_MIGRATION_ERASE_OFFSET:X}",
+                        f"0x{STOCK_MIGRATION_ERASE_SIZE:X}",
+                    ],
+                    log,
+                    runner=runner,
+                    after="no-reset",
+                )
+            _log("Writing bootloader, partition table, otadata, CAN updater and cancfg")
             _run_node_esptool(
                 port,
                 baud,
                 [
-                    "erase-region",
-                    f"0x{STOCK_MIGRATION_ERASE_OFFSET:X}",
-                    f"0x{STOCK_MIGRATION_ERASE_SIZE:X}",
+                    "write-flash",
+                    "--flash-mode",
+                    SOLO_FLASH_MODE,
+                    "--flash-freq",
+                    SOLO_FLASH_FREQ,
+                    "--flash-size",
+                    layout.flash_size,
+                    f"0x{layout.bootloader:X}",
+                    str(bundle.bootloader),
+                    f"0x{layout.table_offset:X}",
+                    str(layout.table),
+                    f"0x{layout.otadata:X}",
+                    str(bundle.otadata),
+                    f"0x{layout.factory:X}",
+                    str(bundle.updater),
+                    f"0x{layout.cancfg:X}",
+                    str(cancfg_path),
                 ],
                 log,
-                runner=runner,
+                progress,
+                runner,
                 after="no-reset",
             )
-        _log("Writing bootloader, partition table, otadata, CAN updater and cancfg")
-        _run_node_esptool(
-            port,
-            baud,
-            [
-                "write-flash",
-                "--flash-mode",
-                SOLO_FLASH_MODE,
-                "--flash-freq",
-                SOLO_FLASH_FREQ,
-                "--flash-size",
-                layout.flash_size,
-                f"0x{layout.bootloader:X}",
-                str(bundle.bootloader),
-                f"0x{layout.table_offset:X}",
-                str(layout.table),
-                f"0x{layout.otadata:X}",
-                str(bundle.otadata),
-                f"0x{layout.factory:X}",
-                str(bundle.updater),
-                f"0x{layout.cancfg:X}",
-                str(cancfg_path),
-            ],
-            log,
-            progress,
-            runner,
-            after="no-reset",
-        )
-        readback = _read_node_flash(
-            port,
-            baud,
-            layout.cancfg,
-            len(cancfg),
-            log,
-            runner,
-            after="no-reset",
-        )
-        if readback != cancfg:
-            raise FlashFailedError(
-                f"cancfg read-back mismatch at 0x{layout.cancfg:X}: first difference at "
-                f"+0x{_first_difference(cancfg, readback):X} ({len(readback)} bytes read)"
+            readback = _read_node_flash(
+                port,
+                baud,
+                layout.cancfg,
+                len(cancfg),
+                log,
+                runner,
+                after="no-reset",
             )
+            if readback != cancfg:
+                raise FlashFailedError(
+                    f"cancfg read-back mismatch at 0x{layout.cancfg:X}: first difference at "
+                    f"+0x{_first_difference(cancfg, readback):X} ({len(readback)} bytes read)"
+                )
         _log("cancfg verified.")
         if app_path is not None:
             otadata_path = Path(tmp) / "otadata_ota0.bin"

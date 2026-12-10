@@ -7,22 +7,26 @@ partition; cli.py and app.py offer the names. parse_config_block decodes a block
 from a device exactly as the firmware's dfu_config_parse/dfu_config_can_ids do.
 
 It also encodes and decodes the 44-byte unit serial record: a per-board serial text (e.g.
-A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base, so
-the block stays v2 and a reader that does not know the record just ignores it.
-build_config_image and with_serial_record lay out both for the RA4M1 data flash.
+A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base (the
+RA4M1's CONFIG_ADDRESS, or the start of an ESP32-S3 board's cancfg partition), so the block
+stays v2 and a reader that does not know the record just ignores it. build_config_image lays
+out both for the RA4M1 data flash; with_serial_record places the record for either target.
 
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
              the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout
              and its offset, the RA4M1 data-flash image that holds block and record, the rule
              a new serial must pass (validate_serial), the unit naming scheme it is checked
-             against (serial_follows_scheme), and the last bootloader release that does not
-             report the serial (LAST_RELEASE_WITHOUT_SERIAL).
+             against (serial_follows_scheme), the last RA4M1 bootloader and ESP32 updater
+             releases that do not report the serial (LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
+             LAST_ESP32_RELEASE_WITHOUT_SERIAL), and how much of the serial an ESP32
+             updater's USB serial number carries (NODE_USB_SERIAL_MAX_LEN).
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
              text and the decoder's fallback); reading the block off a device (flasher.py);
              which flash paths write a serial, and keeping the one already on a board
-             (flasher.py, cli.py).
+             (flasher.py, cli.py); the ESP32 cancfg image the record shares with the
+             board-profile record (board_profile.py).
 Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS and field limits
              are shared byte-for-byte with the bootloader that reads this block. Do not change
              any of them without changing the bootloader too. The provisioning defaults and
@@ -33,11 +37,16 @@ Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS
              adds bytes after it, and no serial leaves today's 80 bytes. The naming scheme
              is advice, never enforced. validate_serial is the one rule for a serial this
              tool writes; it is narrower than what parse_serial_record reads back (any
-             printable ASCII), and neither is part of the frozen contract.
-Errors:      raises DfuConfigError subclasses: InvalidNameError for a bad name or serial,
-             InvalidCanIdError for an out-of-range or half-specified CAN ID pair.
-             parse_config_block and parse_serial_record never raise: an invalid block or
-             record decodes to None, as does a record whose serial is not printable ASCII.
+             printable ASCII), and neither is part of the frozen contract. Text decoded
+             from a device is printable ASCII only, because it reaches terminals, the TUI
+             and its saved state: a name byte outside 0x20..0x7E decodes to "?", and a
+             serial holding one decodes to no serial.
+Errors:      raises DfuConfigError or a subclass: InvalidNameError for a bad name or serial,
+             InvalidCanIdError for an out-of-range or half-specified CAN ID pair,
+             DfuConfigError itself from with_serial_record for bytes that do not fit the
+             layout. parse_config_block and parse_serial_record never raise: an invalid
+             block or record decodes to None, as does a record whose serial is not
+             printable ASCII.
 Depends on:  the standard library only.
 See also:    tests/test_dfu_config.py, flasher.py
 
@@ -56,7 +65,8 @@ Block layout v2 (little-endian, 80 bytes, every unused/tail byte padded with 0xF
                                   0xFFFF = unset → bootloader default 0x79F
     0x4C  u32       crc32         = zlib.crc32 over the first 76 bytes (0x00..0x4B)
 
-Unit serial record v1 (little-endian, 44 bytes, at config base + 0x100; RA4M1: 0x40101D00):
+Unit serial record v1 (little-endian, 44 bytes, at config base + 0x100; RA4M1: 0x40101D00,
+ESP32-S3: cancfg + 0x100):
 
     0x00  u32       magic         = 0xDF5E71A1
     0x04  u8        version       = 1
@@ -112,7 +122,8 @@ DEFAULT_BOOT_REPLY_ID: Final[int] = 0x79F  # boot→host
 
 # --- Unit serial record (its own record, apart from the block) ----------------
 # FROZEN CONTRACT — mirrored in the bootloader, like the block above.
-SERIAL_RECORD_OFFSET: Final[int] = 0x100  # from the config base (RA4M1: CONFIG_ADDRESS)
+# From the config base: the RA4M1's CONFIG_ADDRESS, or the start of an ESP32 cancfg partition.
+SERIAL_RECORD_OFFSET: Final[int] = 0x100
 SERIAL_RECORD_MAGIC: Final[int] = 0xDF5E71A1
 SERIAL_RECORD_VERSION: Final[int] = 1
 SERIAL_RECORD_SIZE: Final[int] = 44
@@ -123,11 +134,17 @@ _SERIAL_HEADER_FORMAT: Final[str] = "<IBBH"
 _SERIAL_HEADER_SIZE: Final[int] = struct.calcsize(_SERIAL_HEADER_FORMAT)  # 8
 _SERIAL_RESERVED: Final[int] = 0xFFFF
 _SERIAL_CRC_COVERAGE: Final[int] = SERIAL_RECORD_SIZE - 4  # 40
-# Not part of the contract. The last Embedded-CAN-Bootloaders C RA4M1 release that does not
-# know the record; it and every other older reader ignore the serial.
-LAST_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
+# Not part of the contract. The last Embedded-CAN-Bootloaders C RA4M1 and ESP32 releases that
+# do not know the record; they and every other older reader ignore the serial.
+LAST_RA4M1_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
+LAST_ESP32_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-esp32-v1.4.0"
+# Not part of the contract. An ESP32 updater that knows the record shows this many characters
+# of the serial as its USB serial-number string; the record, and the updater's CAN report of
+# it, carry all of MAX_SERIAL_LEN.
+NODE_USB_SERIAL_MAX_LEN: Final[int] = 31
 # The unit naming scheme: letter, digit, "-", three or more digits, "-", letter + "DU".
-SERIAL_SCHEME_EXAMPLE: Final[str] = "A7-1000-IDU"
+RA4M1_SERIAL_SCHEME_EXAMPLE: Final[str] = "A7-1000-IDU"
+ESP32_SERIAL_SCHEME_EXAMPLE: Final[str] = "S3-001-IDU"
 # Not part of the contract. The bootloader shows the serial as the USB serial-number string,
 # and Windows ignores a USB serial number that contains a comma.
 _SERIAL_FORBIDDEN_CHAR: Final[str] = ","
@@ -182,6 +199,8 @@ class InvalidCanIdError(DfuConfigError):
 class DfuConfig:
     """A decoded, CRC-valid config block as the firmware applies it.
 
+    ``manufacturer`` and ``product`` are for display: a stored byte outside printable
+    ASCII (0x20..0x7E) reads as ``?``, so they are not always the bytes on the device.
     ``boot_cmd_id``/``boot_reply_id`` are the IDs the device will actually use:
     each falls back to its default (0x79E/0x79F) independently when the stored
     field is unset or not an 11-bit ID, and both are defaults for a v1 block.
@@ -308,6 +327,11 @@ def _effective_can_id(stored: int, default: int) -> int:
     return stored if stored <= MAX_CAN_ID else default
 
 
+def _display_text(name: bytes) -> str:
+    """``name`` as printable ASCII, with ``?`` for every byte outside 0x20..0x7E."""
+    return "".join(chr(byte) if _MIN_ASCII <= byte <= _MAX_ASCII else "?" for byte in name)
+
+
 def parse_config_block(data: bytes) -> DfuConfig | None:
     """Decode a config block read from a device, or ``None`` if it is invalid.
 
@@ -316,6 +340,10 @@ def parse_config_block(data: bytes) -> DfuConfig | None:
     lengths are <= 32 and that version's CRC32 matches. ``None`` means
     unprovisioned (e.g. erased 0xFF flash) or corrupt, and the device then uses
     its defaults (0x79E/0x79F, empty name). Bytes past ``BLOCK_SIZE`` are ignored.
+
+    The names come back for display only: every byte outside printable ASCII
+    (0x20..0x7E) is replaced with ``?``, so a control character on a device never
+    reaches a terminal, the TUI or its saved state. Nothing writes them back.
     """
     if len(data) < BLOCK_SIZE:
         return None
@@ -340,10 +368,10 @@ def parse_config_block(data: bytes) -> DfuConfig | None:
         cmd_id = _effective_can_id(stored_cmd, DEFAULT_BOOT_CMD_ID)
         reply_id = _effective_can_id(stored_reply, DEFAULT_BOOT_REPLY_ID)
     # The firmware does not re-check the name bytes once the CRC authenticates them;
-    # replace any non-ASCII byte rather than reject a block the device accepts.
+    # replace any unprintable byte rather than reject a block the device accepts.
     return DfuConfig(
-        manufacturer=data[_MFR_OFFSET : _MFR_OFFSET + mfr_len].decode("ascii", "replace"),
-        product=data[_PROD_OFFSET : _PROD_OFFSET + prod_len].decode("ascii", "replace"),
+        manufacturer=_display_text(data[_MFR_OFFSET : _MFR_OFFSET + mfr_len]),
+        product=_display_text(data[_PROD_OFFSET : _PROD_OFFSET + prod_len]),
         boot_cmd_id=cmd_id,
         boot_reply_id=reply_id,
     )
@@ -468,11 +496,27 @@ def build_config_image(
     return with_serial_record(block, build_serial_record(serial))
 
 
-def with_serial_record(block: bytes, record: bytes) -> bytes:
-    """Lay ``record`` out after ``block``: 0xFF up to ``SERIAL_RECORD_OFFSET``, then the record.
+def with_serial_record(below_record: bytes, record: bytes) -> bytes:
+    """Lay ``record`` out at ``SERIAL_RECORD_OFFSET``: ``below_record``, 0xFF, then the record.
 
-    ``block`` is the 80-byte config block and ``record`` a 44-byte unit serial record,
-    as built by ``build_serial_record`` or read off a board. Neither is checked here.
+    ``below_record`` is what sits below the record: the 80-byte config block, on an ESP32
+    cancfg image followed by the board-profile record. ``record`` is a 44-byte unit serial
+    record, as built by ``build_serial_record`` or read off a board; only its size is
+    checked, so one this tool would not write is laid out as it is.
+
+    Raises:
+        DfuConfigError: if ``below_record`` is longer than ``SERIAL_RECORD_OFFSET`` (it
+            would push the record off its offset) or ``record`` is not
+            ``SERIAL_RECORD_SIZE`` bytes.
     """
-    gap = bytes([_PAD_BYTE]) * (SERIAL_RECORD_OFFSET - len(block))
-    return block + gap + record
+    if len(below_record) > SERIAL_RECORD_OFFSET:
+        raise DfuConfigError(
+            f"the bytes below the unit serial record must fit in {SERIAL_RECORD_OFFSET}, "
+            f"got {len(below_record)}"
+        )
+    if len(record) != SERIAL_RECORD_SIZE:
+        raise DfuConfigError(
+            f"a unit serial record is {SERIAL_RECORD_SIZE} bytes, got {len(record)}"
+        )
+    gap = bytes([_PAD_BYTE]) * (SERIAL_RECORD_OFFSET - len(below_record))
+    return below_record + gap + record

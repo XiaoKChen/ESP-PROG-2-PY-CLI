@@ -17,10 +17,13 @@ Not here:    USB/serial/SWD access and all flashing logic (flasher.py); the stat
 Invariants:  no flash, erase or provision starts before its wizard's confirm returns "y".
              Flashing the RA4M1 needs a Detect that found a flashable RA4M1. A SOLO port is
              never guessed: the user picks or types it. No write starts while one runs.
-             An RA4M1 unit serial reaches flasher.flash from the job alone and is shown only
-             in the session log (the typed one, and flasher.flash naming the one already on
-             the board): it is never part of the Settings or the saved state, whose Recent
-             runs hold flasher's error text, which carries no serial.
+             A unit serial reaches flasher (flash, flash_solo, provision_node) from the job
+             alone and is shown only where nothing is saved: in the session log (the typed
+             one, flasher naming the one already on the board, and the one a SOLO config
+             read found) and, for that read, in the status line while it lasts. It is never
+             part of the Settings or the saved state, whose Recent runs hold the result
+             message and flasher's error text; neither carries a serial, and neither points
+             at the session log, which is gone when the app closes.
 Concurrency: flasher calls run in Textual thread workers (@work(thread=True)); results and
              progress reach the UI only via call_from_thread. Every write and serial read
              runs in the exclusive "flash" worker group, and no new one (nor a Detect) starts
@@ -49,7 +52,7 @@ from textual.binding import Binding, BindingType
 from textual.timer import Timer
 
 from . import __version__, flasher
-from .board_profile import BoardProfile, describe_read_profile
+from .board_profile import describe_read_profile
 from .dfu_config import DEFAULT_BOOT_CMD_ID, DEFAULT_BOOT_REPLY_ID
 from .flasher import DetectResult, TargetState
 from .tui import flows, state
@@ -461,8 +464,7 @@ class FlasherApp(App[None]):
                         f"Boot CAN IDs: host->boot=[b]0x{job.boot_cmd_id:03X}[/b] "
                         f"boot->host=[b]0x{job.boot_reply_id:03X}[/b]"
                     )
-                if job.serial:
-                    self._write_log(f"Unit serial: [b]{escape(job.serial)}[/b]")
+                self._log_unit_serial(job.serial)
                 self.flash_target_worker(job)
             case flows.AppFlashJob():
                 name = job.bin_path.name
@@ -475,11 +477,13 @@ class FlasherApp(App[None]):
             case flows.SoloFlashJob():
                 label = f"Flashing {job.profile.product} via {job.port}"
                 self._begin_job(target, operation, job.port, title, label)
+                self._log_unit_serial(job.serial)
                 self.flash_solo_worker(job)
             case flows.SoloProvisionJob():
                 label = f"Provisioning cancfg on {job.port}"
                 self._begin_job(target, operation, f"{job.port} · provision", title, label)
-                self.provision_solo_worker(job.port, job.manufacturer, job.profile)
+                self._log_unit_serial(job.serial)
+                self.provision_solo_worker(job)
             case flows.SoloReadJob():
                 label = f"Reading cancfg from {job.port}"
                 self._begin_job(target, operation, f"{job.port} · read", title, label)
@@ -494,6 +498,10 @@ class FlasherApp(App[None]):
                 self._begin_job(target, operation, job.port, title, label)
                 self.flash_probe_worker(job.firmware, job.port)
 
+    def _log_unit_serial(self, serial: str | None) -> None:
+        if serial:
+            self._write_log(f"Unit serial: [b]{escape(serial)}[/b]")
+
     def _begin_job(
         self, target: Target, operation: Operation, detail: str, title: str, label: str
     ) -> None:
@@ -503,7 +511,12 @@ class FlasherApp(App[None]):
         self._set_activity(_FLASH_GROUP, label)
         self._write_log(f"[b]{escape(label)}[/b] …")
 
-    def _job_done(self, ok: bool, message: str) -> None:
+    def _job_done(self, ok: bool, message: str, status: str | None = None) -> None:
+        """End the running job; ``message`` is logged and saved with its Recent run.
+
+        ``status`` replaces ``message`` in the status line only, for text that must not be
+        saved (a unit serial read off a board).
+        """
         self._clear_activity(_FLASH_GROUP)
         self._write_log(f"[{'green' if ok else 'red'}]{escape(message)}[/]")
         if self._job is not None:
@@ -519,7 +532,7 @@ class FlasherApp(App[None]):
             run_screen.finish()
             if self.screen is run_screen:
                 self.pop_screen()
-        self._post_status("ok" if ok else "err", message)
+        self._post_status("ok" if ok else "err", status or message)
         self._dashboard.rebuild()
 
     def _solo_config_read(self, node: flasher.NodeConfig) -> None:
@@ -534,7 +547,14 @@ class FlasherApp(App[None]):
                 f"Node config: {config.manufacturer} / {config.product}, "
                 f"host->boot=0x{config.boot_cmd_id:03X} boot->host=0x{config.boot_reply_id:03X}"
             )
-        self._job_done(True, f"{message}; {describe_read_profile(node.profile)}")
+        result = f"{message}; {describe_read_profile(node.profile)}; unit serial: "
+        if node.serial is None:
+            self._job_done(True, f"{result}none")
+            return
+        # The message is saved with the Recent run, so it only says that there is a serial.
+        # The log and the status line show the serial itself, quoted: it is the board's text.
+        self._write_log(f'Unit serial on the board: [b]"{escape(node.serial)}"[/b]')
+        self._job_done(True, f"{result}set", status=f'{result}"{node.serial}"')
 
     def _flash_running(self) -> bool:
         return any(w.group == _FLASH_GROUP and not w.is_finished for w in self.workers)
@@ -648,6 +668,7 @@ class FlasherApp(App[None]):
                     manufacturer=job.manufacturer,
                     progress=lambda f: self.call_from_thread(self._set_progress, f),
                     log=self._worker_log,
+                    serial=job.serial,
                 )
             self.call_from_thread(
                 self._job_done, True, f"{job.profile.product} flashed and rebooted."
@@ -657,12 +678,13 @@ class FlasherApp(App[None]):
             self.call_from_thread(self._job_done, False, f"SOLO flash failed: {exc}")
 
     @work(thread=True, exclusive=True, group=_FLASH_GROUP)
-    def provision_solo_worker(self, port: str, manufacturer: str, profile: BoardProfile) -> None:
+    def provision_solo_worker(self, job: flows.SoloProvisionJob) -> None:
+        profile = job.profile
         boot_cmd_id, boot_reply_id = profile.boot_ids
         try:
             flasher.provision_node(
-                port,
-                manufacturer,
+                job.port,
+                job.manufacturer,
                 profile.product,
                 boot_cmd_id=boot_cmd_id,
                 boot_reply_id=boot_reply_id,
@@ -670,6 +692,7 @@ class FlasherApp(App[None]):
                 log=self._worker_log,
                 # A SOLO product rewrites the whole cancfg sector, so keep its board profile.
                 profile=profile,
+                serial=job.serial,
             )
             self.call_from_thread(
                 self._job_done, True, f"cancfg provisioned for {profile.product}."
