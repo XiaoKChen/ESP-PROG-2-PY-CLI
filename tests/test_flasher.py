@@ -39,7 +39,19 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               new serial, writing a valid one back byte for byte (write_dfu_config too), a
               new serial replacing it, an invalid or unreadable one counting as none; a
               read-back difference in the block or the record failing with a message that
-              holds neither the serial nor its hex,
+              holds neither the serial nor its hex;
+              the unit serial record on an ESP32-S3 board through provision_node (with and
+              without a profile) and flash_solo: a new serial adding its record with every
+              other byte as the path wrote it before, no serial on a blank board writing
+              exactly what it always wrote, the cancfg read coming before any erase or write
+              (the stock-migration erase included), a valid record kept byte for byte, a new
+              serial replacing it, an invalid record or stock leftovers counting as none, an
+              unreadable one not stopping the write (but still failing provision_node with a
+              profile, whose record version comes from that read), an invalid serial refused
+              before esptool, a read-back difference failing with a message that holds
+              neither the serial nor its hex, and the one warning for a serial longer than
+              the updater's USB string; read_node_config decoding the unit serial (present,
+              absent, corrupt) in its one read;
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -79,12 +91,15 @@ from esp_prog2_flasher.dfu_config import (
     BLOCK_SIZE,
     CONFIG_ADDRESS,
     DEFAULT_MANUFACTURER,
-    LAST_RELEASE_WITHOUT_SERIAL,
+    LAST_ESP32_RELEASE_WITHOUT_SERIAL,
+    LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
+    MAX_SERIAL_LEN,
     SERIAL_RECORD_OFFSET,
     SERIAL_RECORD_SIZE,
     InvalidNameError,
     build_config_block,
     build_serial_record,
+    with_serial_record,
 )
 from esp_prog2_flasher.flasher import (
     APP_BASE_ADDRESS,
@@ -94,6 +109,7 @@ from esp_prog2_flasher.flasher import (
     ESPTOOL_PROGRESS,
     NODE_CHIP,
     NODE_ROM_PORT_TIMEOUT_S,
+    NODE_USB_SERIAL_MAX_LEN,
     RA4M1_CODE_FLASH_END,
     RA4M1_METADATA_ADDRESS,
     RA4M1_METADATA_SIZE,
@@ -207,13 +223,20 @@ class FakeEsptool:
     """
 
     def __init__(
-        self, returncode: int = 0, corrupt_reads: bool = False, reset_returncode: int = 0
+        self,
+        returncode: int = 0,
+        corrupt_reads: bool = False,
+        reset_returncode: int = 0,
+        corrupt_at: int = 0,
+        failing_read_size: int | None = None,
     ) -> None:
         self.calls: list[list[str]] = []
         self.flash: dict[int, bytes] = {}
         self._returncode = returncode
-        self._corrupt_reads = corrupt_reads
+        self._corrupt_reads = corrupt_reads  # every read comes back with one byte flipped,
+        self._corrupt_at = corrupt_at  # the one at this offset of the read
         self._reset_returncode = reset_returncode
+        self._failing_read_size = failing_read_size  # the first read-flash of this size exits 1
 
     def __call__(
         self, args: list[str], progress: ProgressCallback | None, log: LogCallback | None
@@ -228,12 +251,22 @@ class FakeEsptool:
             return self._returncode
         if "write-flash" in command:
             self._write(command[command.index("write-flash") + 1 :])
+        elif "erase-region" in command:
+            first, length = (int(text, 16) for text in command[-2:])
+            self.flash = {
+                at: data for at, data in self.flash.items() if not first <= at < first + length
+            }
         elif "read-flash" in command:
             start = command.index("read-flash")
             offset, size, out = command[start + 1 : start + 4]
-            data = self.flash.get(int(offset, 16), b"\xff" * int(size))[: int(size)]
-            if self._corrupt_reads:
-                data = bytes([data[0] ^ 0xFF]) + data[1:]
+            if int(size) == self._failing_read_size:
+                self._failing_read_size = None
+                return 1
+            # Flash past what was written reads as erased, as after the sector erase.
+            data = self.flash.get(int(offset, 16), b"")[: int(size)].ljust(int(size), b"\xff")
+            if self._corrupt_reads and self._corrupt_at < len(data):
+                at = self._corrupt_at
+                data = data[:at] + bytes([data[at] ^ 0xFF]) + data[at + 1 :]
             Path(out).write_bytes(data)
         return 0
 
@@ -261,6 +294,11 @@ _RESET_COMMAND = [
     "watchdog-reset",
     "chip-id",
 ]
+
+
+_HEAD_SIZE = SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE
+# What every cancfg write starts with: one read that finds a unit serial record to keep.
+_READ_CANCFG_HEAD = [*_conn("no-reset"), "read-flash", "0x11000", str(_HEAD_SIZE), "read.bin"]
 
 
 def _write_bundle(flash_size: str, table: str, factory: str) -> list[str]:
@@ -298,6 +336,7 @@ def test_odu_plan_without_app(tmp_path: Path) -> None:
         _ODU, _PORT, _make_bundle(tmp_path / "bundle"), enter_download_mode=_port_as_is, runner=fake
     )
     assert fake.calls == [
+        _READ_CANCFG_HEAD,
         _write_bundle("4MB", "partition-table-node-4MB.bin", "0x20000"),
         [*_conn("no-reset"), "read-flash", "0x11000", "4096", "read.bin"],
         _RESET_COMMAND,
@@ -407,6 +446,7 @@ def test_idu_plan_with_migration_and_app(tmp_path: Path) -> None:
         runner=fake,
     )
     assert fake.calls == [
+        _READ_CANCFG_HEAD,
         [*_conn("no-reset"), "erase-region", "0x10000", "0x10000"],
         _write_bundle("16MB", "partition-table-idu-16MB.bin", "0xFA0000"),
         [*_conn("no-reset"), "read-flash", "0x11000", "4096", "read.bin"],
@@ -460,6 +500,7 @@ def test_interaction_plan_always_migrates_from_stock_with_app(tmp_path: Path) ->
         log=logs.append,
     )
     assert fake.calls == [
+        _READ_CANCFG_HEAD,
         [*_conn("no-reset"), "erase-region", "0x10000", "0x10000"],
         _write_bundle("16MB", "partition-table-node-16MB.bin", "0x20000"),
         [*_conn("no-reset"), "read-flash", "0x11000", "4096", "read.bin"],
@@ -529,7 +570,7 @@ def test_readback_mismatch_fails_before_the_app(tmp_path: Path) -> None:
             enter_download_mode=_port_as_is,
             runner=fake,
         )
-    assert [call[6] for call in fake.calls] == ["write-flash", "read-flash"]
+    assert [call[6] for call in fake.calls] == ["read-flash", "write-flash", "read-flash"]
 
 
 def test_esptool_failure_raises(tmp_path: Path) -> None:
@@ -538,7 +579,8 @@ def test_esptool_failure_raises(tmp_path: Path) -> None:
         flash_solo(
             _ODU, _PORT, _make_bundle(tmp_path / "b"), enter_download_mode=_port_as_is, runner=fake
         )
-    assert len(fake.calls) == 1
+    # The read for a unit serial to keep fails without stopping the flash; the write stops it.
+    assert [call[6] for call in fake.calls] == ["read-flash", "write-flash"]
 
 
 def test_failing_final_reset_does_not_fail_the_flash(tmp_path: Path) -> None:
@@ -783,7 +825,14 @@ def test_provision_node_without_profile_writes_the_block_only() -> None:
         runner=fake,
     )
     assert fake.flash[0x11000] == _ODU.config_block(DEFAULT_MANUFACTURER)
-    assert [call[6] for call in fake.calls[:-1]] == ["read-flash", "write-flash", "read-flash"]
+    assert [call[6] for call in fake.calls[:-1]] == [
+        "read-flash",
+        "read-flash",
+        "write-flash",
+        "read-flash",
+    ]
+    assert fake.calls[1] == _READ_CANCFG_HEAD
+    assert fake.calls[-2][-3:] == ["0x11000", "80", "read.bin"]
 
 
 def test_provision_node_with_profile_writes_the_cancfg_image() -> None:
@@ -805,7 +854,7 @@ def test_provision_node_with_profile_writes_the_cancfg_image() -> None:
         "write-flash",
         "read-flash",
     ]
-    assert fake.calls[1][-3:] == ["0x11000", str(0x50 + 56), "read.bin"]
+    assert fake.calls[1] == _READ_CANCFG_HEAD
     assert fake.calls[-2][-3:] == ["0x11000", "4096", "read.bin"]
 
 
@@ -840,13 +889,12 @@ def _node_with_cancfg(image: bytes) -> FakeEsptool:
 def test_read_node_config_decodes_block_and_profile_in_one_read() -> None:
     fake = _node_with_cancfg(_golden_cancfg("SOLO IDU Controller"))
     node = read_node_config(_PORT, enter_download_mode=_port_as_is, runner=fake)
-    assert fake.calls[-2][-3:] == [
-        "0x11000",
-        str(PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE),
-        "read.bin",
-    ]
+    assert _HEAD_SIZE >= PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE
+    assert [call[6] for call in fake.calls] == ["read-flash", "read-flash", "chip-id"]
+    assert fake.calls[1] == _READ_CANCFG_HEAD
     assert node.config is not None and node.config.product == "SOLO IDU Controller"
     assert node.profile == _IDU.record
+    assert node.serial is None
 
 
 def test_read_node_config_decodes_a_v2_profile() -> None:
@@ -864,7 +912,7 @@ def test_read_node_config_reports_an_erased_partition_as_undecoded() -> None:
         enter_download_mode=_port_as_is,
         runner=_node_with_cancfg(bytes([0xFF]) * CANCFG_IMAGE_SIZE),
     )
-    assert node.config is None and node.profile is None
+    assert node.config is None and node.profile is None and node.serial is None
 
 
 # Each node path, run on ``port`` with the given download-mode entry; tmp_path holds a bundle.
@@ -1466,7 +1514,7 @@ def test_flash_writes_and_verifies_the_block_and_the_serial_record_in_one_image(
     reported_by = logged[logged.index(verified) + 1]
     assert logged.index(wrote) < logged.index(verified)
     assert "unit serial is reported only by" in reported_by
-    assert LAST_RELEASE_WITHOUT_SERIAL in reported_by
+    assert LAST_RA4M1_RELEASE_WITHOUT_SERIAL in reported_by
     assert not [line for line in logged if "on the board" in line]
 
 
@@ -1605,6 +1653,390 @@ def test_write_dfu_config_keeps_the_serial_already_on_the_board(
 
     assert accesses == _config_accesses(build_config_block("Acme", "Widget-1") + _GAP + on_board)
     assert f"Keeping the unit serial already on the board: {_BOARD_SERIAL}" in logged
+
+
+_NODE_SERIAL = "S3-001-IDU"
+_CUSTOM_NODE_BLOCK = build_config_block(DEFAULT_MANUFACTURER, "My Node", 0x700, 0x701)
+# One cancfg write on ``fake``, given a bundle folder, the serial and the list its log goes to.
+SerialWrite = Callable[[FakeEsptool, Path, str | None, list[str]], None]
+
+
+def _provision_custom_node(
+    fake: FakeEsptool, _tmp: Path, serial: str | None, logged: list[str]
+) -> None:
+    provision_node(
+        _PORT,
+        DEFAULT_MANUFACTURER,
+        "My Node",
+        0x700,
+        0x701,
+        serial=serial,
+        enter_download_mode=_port_as_is,
+        runner=fake,
+        log=logged.append,
+    )
+
+
+def _provision_idu(fake: FakeEsptool, _tmp: Path, serial: str | None, logged: list[str]) -> None:
+    provision_node(
+        _PORT,
+        DEFAULT_MANUFACTURER,
+        "SOLO IDU Controller",
+        0x05,
+        0x06,
+        profile=_IDU,
+        serial=serial,
+        enter_download_mode=_port_as_is,
+        runner=fake,
+        log=logged.append,
+    )
+
+
+def _flash_solo_idu(fake: FakeEsptool, tmp: Path, serial: str | None, logged: list[str]) -> None:
+    flash_solo(
+        _IDU,
+        _PORT,
+        _make_bundle(tmp / "bundle"),
+        serial=serial,
+        enter_download_mode=_port_as_is,
+        runner=fake,
+        log=logged.append,
+    )
+
+
+# Each ESP32 path that writes cancfg, with the image it wrote at 0x11000 before the unit serial
+# record existed: what it must still write without one, and all but the record with one.
+_SERIAL_WRITES = pytest.mark.parametrize(
+    ("write", "without_record"),
+    [
+        pytest.param(_provision_custom_node, _CUSTOM_NODE_BLOCK, id="provision-without-profile"),
+        pytest.param(
+            _provision_idu, _golden_cancfg("SOLO IDU Controller"), id="provision-with-profile"
+        ),
+        pytest.param(_flash_solo_idu, _golden_cancfg("SOLO IDU Controller"), id="flash-solo"),
+    ],
+)
+
+
+def _with_record(without_record: bytes, record: bytes) -> bytes:
+    """``without_record`` with ``record`` at +0x100, laid out here and not by the module.
+
+    Bytes 0x00..0xFF are the old image's (0xFF where an 80-byte block ended, as the sector
+    erase left them), and so is everything past the record.
+    """
+    head = without_record[:SERIAL_RECORD_OFFSET].ljust(SERIAL_RECORD_OFFSET, b"\xff")
+    return head + record + without_record[_HEAD_SIZE:]
+
+
+def _board_holding(at_record_offset: bytes, failing_read_size: int | None = None) -> FakeEsptool:
+    """A board whose cancfg is erased but for ``at_record_offset`` at +0x100."""
+    fake = FakeEsptool(failing_read_size=failing_read_size)
+    fake.flash[0x11000] = b"\xff" * SERIAL_RECORD_OFFSET + at_record_offset
+    return fake
+
+
+def _serial_lines(logged: list[str]) -> list[str]:
+    """The log lines about a unit serial, the ``Writing ...`` step line aside."""
+    return [line for line in logged if "unit serial" in line and not line.startswith("Writing ")]
+
+
+@_SERIAL_WRITES
+def test_node_write_with_a_serial_adds_its_record_and_changes_no_other_byte(
+    tmp_path: Path, write: SerialWrite, without_record: bytes
+) -> None:
+    fake = FakeEsptool()
+    logged: list[str] = []
+
+    write(fake, tmp_path, _NODE_SERIAL, logged)
+
+    assert fake.flash[0x11000] == _with_record(without_record, build_serial_record(_NODE_SERIAL))
+    # An older updater ignores the record, so the write says who reports the serial.
+    (reported_by,) = _serial_lines(logged)
+    assert "unit serial is reported only by" in reported_by
+    assert LAST_ESP32_RELEASE_WITHOUT_SERIAL in reported_by
+    assert fake.calls[-1] == _RESET_COMMAND
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize("serial", [None, ""])
+def test_node_write_without_a_serial_on_a_blank_board_writes_what_it_always_wrote(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, serial: str | None
+) -> None:
+    fake = FakeEsptool()
+    logged: list[str] = []
+
+    write(fake, tmp_path, serial, logged)
+
+    assert fake.flash[0x11000] == without_record
+    assert _serial_lines(logged) == []
+    # The read for a record to keep comes before anything is erased or written.
+    changes = [i for i, call in enumerate(fake.calls) if call[6] in ("write-flash", "erase-region")]
+    assert fake.calls.index(_READ_CANCFG_HEAD) < changes[0]
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize(
+    "on_board",
+    [
+        # What a stock app or another layout leaves there before cancfg exists.
+        pytest.param(bytes(range(256)), id="stock-leftovers"),
+        pytest.param(b"\x00" * SERIAL_RECORD_SIZE, id="all-zero"),
+        pytest.param(build_serial_record(_BOARD_SERIAL)[:-1] + b"\x00", id="bad-crc"),
+        pytest.param(_serial_record(b""), id="serial-len-0"),
+        pytest.param(_serial_record(b"B2\x1b123-ODU"), id="control-character"),
+    ],
+)
+def test_node_write_treats_an_invalid_record_on_the_board_as_no_serial(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, on_board: bytes
+) -> None:
+    fake = _board_holding(on_board)
+    logged: list[str] = []
+
+    write(fake, tmp_path, None, logged)
+
+    assert fake.flash[0x11000] == without_record
+    assert _serial_lines(logged) == []
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize("serial", [None, ""])
+@pytest.mark.parametrize(
+    ("on_board", "board_serial"),
+    [
+        (build_serial_record(_BOARD_SERIAL), _BOARD_SERIAL),
+        # Records this tool would not write are still the board's serial: kept byte for byte.
+        (_serial_record(b"rig, 7"), "rig, 7"),
+        (_serial_record(_BOARD_SERIAL.encode(), reserved=0), _BOARD_SERIAL),
+    ],
+    ids=["standard", "comma", "reserved-zero"],
+)
+def test_node_write_without_a_serial_keeps_the_one_already_on_the_board(
+    tmp_path: Path,
+    write: SerialWrite,
+    without_record: bytes,
+    serial: str | None,
+    on_board: bytes,
+    board_serial: str,
+) -> None:
+    fake = _board_holding(on_board)
+    logged: list[str] = []
+
+    write(fake, tmp_path, serial, logged)
+
+    # The fake's write replaces the sector, so the record survives only if it was read first.
+    assert fake.flash[0x11000] == _with_record(without_record, on_board)
+    kept = f"Keeping the unit serial already on the board: {board_serial}"
+    assert _serial_lines(logged) == [kept]
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize(
+    ("on_board", "replaced"),
+    [(build_serial_record(_BOARD_SERIAL), True), (build_serial_record(_NODE_SERIAL), False)],
+    ids=["another-serial", "the-same-serial"],
+)
+def test_node_write_with_a_serial_replaces_the_one_already_on_the_board(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, on_board: bytes, replaced: bool
+) -> None:
+    fake = _board_holding(on_board)
+    logged: list[str] = []
+
+    write(fake, tmp_path, _NODE_SERIAL, logged)
+
+    assert fake.flash[0x11000] == _with_record(without_record, build_serial_record(_NODE_SERIAL))
+    replaces = f"The new unit serial replaces the one already on the board: {_BOARD_SERIAL}"
+    assert (replaces in logged) is replaced
+    assert len([line for line in logged if "on the board" in line]) == int(replaced)
+
+
+@pytest.mark.parametrize(
+    ("write", "without_record"),
+    [
+        pytest.param(_provision_custom_node, _CUSTOM_NODE_BLOCK, id="provision-without-profile"),
+        pytest.param(_flash_solo_idu, _golden_cancfg("SOLO IDU Controller"), id="flash-solo"),
+    ],
+)
+@pytest.mark.parametrize("serial", [None, _NODE_SERIAL])
+def test_node_write_goes_on_when_the_record_on_the_board_cannot_be_read(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, serial: str | None
+) -> None:
+    fake = _board_holding(build_serial_record(_BOARD_SERIAL), failing_read_size=_HEAD_SIZE)
+    logged: list[str] = []
+
+    write(fake, tmp_path, serial, logged)
+
+    written = _with_record(without_record, build_serial_record(serial)) if serial else None
+    assert fake.flash[0x11000] == (written or without_record)
+    unread = "Could not read the unit serial record on the board: treating it as having none."
+    assert unread in logged
+    assert fake.calls[-1] == _RESET_COMMAND
+    assert not [line for line in logged if _BOARD_SERIAL in line]
+
+
+def test_provision_node_with_a_profile_still_fails_when_cancfg_cannot_be_read() -> None:
+    # That read also tells the node's record version, so guessing v1 could drop its safe holds.
+    fake = _board_holding(build_serial_record(_BOARD_SERIAL), failing_read_size=_HEAD_SIZE)
+
+    with pytest.raises(FlashFailedError, match="exited with code 1"):
+        _provision_idu(fake, Path(), None, [])
+
+    assert [call[6] for call in fake.calls] == ["read-flash", "read-flash"]
+
+
+@pytest.mark.parametrize("held", [1, 2])
+def test_provision_node_keeps_the_record_version_and_the_serial_from_one_read(
+    held: ProfileVersion,
+) -> None:
+    on_board = build_serial_record(_BOARD_SERIAL)
+    fake = FakeEsptool()
+    fake.flash[0x11000] = _with_record(_golden_cancfg("SOLO ODU Controller", held), on_board)
+
+    provision_node(
+        _PORT,
+        "Acme",
+        "SOLO ODU Controller",
+        0x03,
+        0x04,
+        profile=_ODU,
+        enter_download_mode=_port_as_is,
+        runner=fake,
+    )
+
+    renamed = build_cancfg_image(_ODU.config_block("Acme"), _ODU.record_for(held), held)
+    assert fake.flash[0x11000] == _with_record(renamed, on_board)
+    assert [call[6] for call in fake.calls[:-1]] == [
+        "read-flash",
+        "read-flash",
+        "write-flash",
+        "read-flash",
+    ]
+
+
+def test_flash_solo_keeps_the_serial_through_the_stock_migration_erase(tmp_path: Path) -> None:
+    on_board = build_serial_record(_BOARD_SERIAL)
+    fake = _board_holding(on_board)
+
+    flash_solo(
+        _IDU,
+        _PORT,
+        _make_bundle(tmp_path / "bundle"),
+        migrate_stock=True,
+        enter_download_mode=_port_as_is,
+        runner=fake,
+    )
+
+    # The erase covers cancfg, so the record is back only because it was read before it.
+    assert [call[6] for call in fake.calls[:2]] == ["read-flash", "erase-region"]
+    assert fake.flash[0x11000] == _with_record(_golden_cancfg("SOLO IDU Controller"), on_board)
+
+
+@_SERIAL_WRITES
+def test_node_write_rejects_an_invalid_serial_before_esptool(
+    tmp_path: Path, write: SerialWrite, without_record: bytes
+) -> None:
+    fake = FakeEsptool()
+    logged: list[str] = []
+
+    with pytest.raises(InvalidNameError, match="serial must not contain a comma"):
+        write(fake, tmp_path, "S3,001-IDU", logged)
+
+    assert fake.calls == []
+    assert logged == []
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize(
+    "corrupt_at",
+    [0x10, SERIAL_RECORD_OFFSET, SERIAL_RECORD_OFFSET + 0x08, SERIAL_RECORD_OFFSET + 0x2B],
+    ids=["block", "record-magic", "record-serial", "record-crc"],
+)
+def test_node_write_fails_on_a_readback_difference_without_showing_the_serial(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, corrupt_at: int
+) -> None:
+    fake = FakeEsptool(corrupt_reads=True, corrupt_at=corrupt_at)
+
+    with pytest.raises(FlashFailedError) as failure:
+        write(fake, tmp_path, _NODE_SERIAL, [])
+
+    # The message ends up in the TUI's saved Recent runs, so it names a place, never bytes.
+    message = str(failure.value)
+    assert f"read-back mismatch at 0x11000: first difference at +0x{corrupt_at:X} (" in message
+    for text in (message, repr(failure.value)):
+        assert _NODE_SERIAL not in text
+        assert _NODE_SERIAL.encode().hex() not in text.lower()
+    assert _RESET_COMMAND not in fake.calls
+
+
+def test_provision_node_without_a_profile_writes_block_gap_and_record_as_300_bytes() -> None:
+    fake = FakeEsptool()
+    logged: list[str] = []
+
+    _provision_custom_node(fake, Path(), _NODE_SERIAL, logged)
+
+    image = with_serial_record(_CUSTOM_NODE_BLOCK, build_serial_record(_NODE_SERIAL))
+    assert fake.flash[0x11000] == image
+    assert len(image) == _HEAD_SIZE == 300
+    assert "Writing DFU config block and unit serial record (300 bytes) @ 0x11000" in logged
+    assert fake.calls[-2][-3:] == ["0x11000", "300", "read.bin"]
+
+
+def test_provision_node_readback_mismatch_names_the_offset_and_the_size() -> None:
+    fake = FakeEsptool(corrupt_reads=True, corrupt_at=0x4F)
+
+    with pytest.raises(FlashFailedError) as failure:
+        _provision_custom_node(fake, Path(), None, [])
+
+    assert str(failure.value) == (
+        "Node config read-back mismatch at 0x11000: first difference at +0x4F (80 bytes written)"
+    )
+
+
+@_SERIAL_WRITES
+@pytest.mark.parametrize("length", [NODE_USB_SERIAL_MAX_LEN, MAX_SERIAL_LEN])
+def test_node_write_warns_once_when_the_serial_is_longer_than_the_usb_string(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, length: int
+) -> None:
+    serial = "S3-001-IDU".ljust(length, "X")
+    fake = FakeEsptool()
+    logged: list[str] = []
+
+    write(fake, tmp_path, serial, logged)
+
+    # Written in full either way: only the USB string is short, CAN reports all of it.
+    assert fake.flash[0x11000] == _with_record(without_record, build_serial_record(serial))
+    warnings = [line for line in logged if "USB serial number" in line]
+    if length <= NODE_USB_SERIAL_MAX_LEN:
+        assert warnings == []
+    else:
+        assert warnings == [
+            "WARNING: the unit serial has 32 characters and the updater's USB serial number "
+            "carries only 31, so its last character will be missing there; CAN reports all 32"
+        ]
+
+
+@pytest.mark.parametrize(
+    ("at_record_offset", "serial"),
+    [
+        pytest.param(build_serial_record(_NODE_SERIAL), _NODE_SERIAL, id="record"),
+        pytest.param(_serial_record(b"rig, 7"), "rig, 7", id="record-this-tool-would-not-write"),
+        pytest.param(b"", None, id="no-record"),
+        pytest.param(build_serial_record(_NODE_SERIAL)[:-1] + b"\x00", None, id="corrupt-record"),
+    ],
+)
+def test_read_node_config_decodes_the_unit_serial_in_the_same_read(
+    at_record_offset: bytes, serial: str | None
+) -> None:
+    image = _golden_cancfg("SOLO ODU Controller", 2)
+    if at_record_offset:
+        image = _with_record(image, at_record_offset)
+    fake = _node_with_cancfg(image)
+
+    node = read_node_config(_PORT, enter_download_mode=_port_as_is, runner=fake)
+
+    assert node.serial == serial
+    assert node.config is not None and node.config.product == "SOLO ODU Controller"
+    assert node.profile == _ODU.record
+    assert [call[6] for call in fake.calls] == ["read-flash", "read-flash", "chip-id"]
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in

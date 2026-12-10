@@ -7,8 +7,10 @@ SOLO_PROFILES.
 
 Covers:       encode_profile_record (v1 and v2), parse_profile_record, profile_record_version,
               describe_read_profile, build_cancfg_image (v2 block at 0x00, record at 0x50,
-              0xFF to 4 KB), BoardProfile (flash size, CAN ID pair, unknown product, the
-              record per version), SOLO_PROFILES, LAYOUT_FLASH_SIZES.
+              0xFF to 4 KB; a unit serial record laid out at 0x100 as given, every other
+              byte unchanged, and the profile record ending below it in both versions),
+              BoardProfile (flash size, CAN ID pair, unknown product, the record per
+              version), SOLO_PROFILES, LAYOUT_FLASH_SIZES.
 Not covered:  which record version a bundle takes and writing the image to a board
               (tests/test_flasher.py covers the gate and the command plan).
 See also:     src/esp_prog2_flasher/board_profile.py, src/esp_prog2_flasher/dfu_config.py
@@ -24,6 +26,7 @@ import pytest
 from esp_prog2_flasher.board_profile import (
     CANCFG_IMAGE_SIZE,
     LAYOUT_FLASH_SIZES,
+    PROFILE_RECORD_MAX_SIZE,
     PROFILE_RECORD_OFFSET,
     PROFILE_RECORD_SIZE,
     PROFILE_RECORD_V2_SIZE,
@@ -42,7 +45,13 @@ from esp_prog2_flasher.board_profile import (
     parse_profile_record,
     profile_record_version,
 )
-from esp_prog2_flasher.dfu_config import DEFAULT_MANUFACTURER, parse_config_block
+from esp_prog2_flasher.dfu_config import (
+    DEFAULT_MANUFACTURER,
+    SERIAL_RECORD_OFFSET,
+    SERIAL_RECORD_SIZE,
+    build_serial_record,
+    parse_config_block,
+)
 
 # Golden vectors from the SOLO one-bootloader spec, shared byte-for-byte with the firmware.
 _GOLDEN_RECORDS = {
@@ -217,6 +226,36 @@ def test_cancfg_image_matches_golden_vectors(name: str, version: ProfileVersion)
     assert config is not None
     assert (config.manufacturer, config.product) == (DEFAULT_MANUFACTURER, name)
     assert (config.boot_cmd_id, config.boot_reply_id) == profile.boot_ids
+
+
+def test_profile_record_ends_below_the_unit_serial_record() -> None:
+    assert max(PROFILE_RECORD_SIZE, PROFILE_RECORD_V2_SIZE) == PROFILE_RECORD_MAX_SIZE
+    assert PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE <= SERIAL_RECORD_OFFSET
+    assert SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE <= CANCFG_IMAGE_SIZE
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "serial_record",
+    [build_serial_record("S3-001-IDU"), bytes(range(SERIAL_RECORD_SIZE))],
+    ids=["built", "as-read-off-a-board"],
+)
+def test_cancfg_image_places_a_serial_record_at_0x100_and_changes_nothing_else(
+    version: ProfileVersion, serial_record: bytes
+) -> None:
+    profile = SOLO_PROFILES["SOLO ODU Controller"]
+    block = profile.config_block(DEFAULT_MANUFACTURER)
+    record = profile.record_for(version)
+    plain = build_cancfg_image(block, record, version)
+
+    image = build_cancfg_image(block, record, version, serial_record)
+
+    record_end = SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE
+    assert len(image) == CANCFG_IMAGE_SIZE
+    assert image[:SERIAL_RECORD_OFFSET] == plain[:SERIAL_RECORD_OFFSET]
+    assert image[SERIAL_RECORD_OFFSET:record_end] == serial_record
+    assert image[record_end:] == plain[record_end:]
+    assert build_cancfg_image(block, record, version, b"") == plain
 
 
 def test_solo_profiles_match_frozen_table() -> None:

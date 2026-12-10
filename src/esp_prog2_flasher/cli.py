@@ -50,7 +50,7 @@ from .dfu_config import (
     DEFAULT_MANUFACTURER,
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
-    LAST_RELEASE_WITHOUT_SERIAL,
+    LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
     MAX_CAN_ID,
     MAX_SERIAL_LEN,
     SERIAL_SCHEME_EXAMPLE,
@@ -296,8 +296,8 @@ def _build_parser() -> argparse.ArgumentParser:
         f"{SERIAL_SCHEME_EXAMPLE}; another form only warns. It is written as a separate unit "
         "serial record beside the DFU config block, which stays unchanged, and replaces a "
         "serial already on the board. Only a C RA4M1 bootloader newer than "
-        f"{LAST_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. Omit it, or pass an "
-        "empty one, to write no new serial: one already on the board is kept. --flash asks "
+        f"{LAST_RA4M1_RELEASE_WITHOUT_SERIAL} reports it; older ones ignore it. Omit it, or pass "
+        "an empty one, to write no new serial: one already on the board is kept. --flash asks "
         "for it only when the device was picked at its interactive prompt and --serial was "
         "not given.",
     )

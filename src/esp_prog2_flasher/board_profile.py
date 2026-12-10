@@ -10,18 +10,22 @@ that cli.py offers.
 
 Owns:        the record layouts, magic, versions, refused GPIOs, bitrate codes and I2C limits;
              the firmware's fallback record (DEFAULT_PROFILE_RECORD, mirrored here, owned by
-             the updater); the cancfg image layout (v2 block at 0x00, record at 0x50, 0xFF to
-             4 KB); and SOLO_PROFILES, the SOLO presets (flash layout, TWAI pins, holds, I2C
-             safe writes, and the v1 record each writes on a bundle without v2 support).
-Not here:    the v2 block and the known devices' CAN ID pairs (dfu_config.py, which a preset's
-             product name keys into); the release bundle, its manifest, which record version
-             a bundle takes, and writing the image to flash (flasher.py); the flags (cli.py).
+             the updater); the cancfg image layout (v2 block at 0x00, record at 0x50, an
+             optional unit serial record at 0x100, 0xFF to 4 KB); and SOLO_PROFILES, the SOLO
+             presets (flash layout, TWAI pins, holds, I2C safe writes, and the v1 record each
+             writes on a bundle without v2 support).
+Not here:    the v2 block, the known devices' CAN ID pairs and the unit serial record with
+             its offset (dfu_config.py, which a preset's product name keys into); the release
+             bundle, its manifest, which record version a bundle takes, which unit serial
+             record a write carries, and writing the image to flash (flasher.py); the flags
+             (cli.py).
 Invariants:  FROZEN CONTRACT — both record layouts, the magic, versions, lengths, CRC, refused
              GPIOs, bitrate codes, I2C limits and the record's 0x50 offset are shared
              byte-for-byte with the Embedded-CAN-Bootloaders ESP32 bootloader and updater that
              read them. Only c-cpp-esp32-v1.3.0 and later read v2; older ones reject it and
              fall back to DEFAULT_PROFILE_RECORD. v1/v2 DFU-config readers only read the first
-             80 bytes, so the record never disturbs them. Every SOLO_PROFILES product is a key
+             80 bytes, so the record never disturbs them. The record ends below the unit
+             serial record's offset in every version. Every SOLO_PROFILES product is a key
              of dfu_config.DEVICE_CAN_IDS, and every preset's v1 record encodes as v1.
 Errors:      raises BoardProfileError subclasses: InvalidProfileError for a record field that
              breaks a rule. parse_profile_record never raises: an invalid or absent record
@@ -66,7 +70,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Final, Literal
 
-from .dfu_config import BLOCK_SIZE, DEVICE_CAN_IDS, build_config_block
+from .dfu_config import (
+    BLOCK_SIZE,
+    DEVICE_CAN_IDS,
+    SERIAL_RECORD_OFFSET,
+    build_config_block,
+    with_serial_record,
+)
 
 # FROZEN CONTRACT — mirrored in the ESP32 bootloader and updater; never change one side alone.
 PROFILE_MAGIC: Final[int] = 0xDFB0A7D1
@@ -84,6 +94,8 @@ _V2_BODY_SIZE: Final[int] = struct.calcsize(_V2_BODY_FORMAT)  # 52 — the v2 CR
 PROFILE_RECORD_V2_SIZE: Final[int] = _V2_BODY_SIZE + 4  # 56
 PROFILE_RECORD_MAX_SIZE: Final[int] = PROFILE_RECORD_V2_SIZE  # what a reader must fetch
 PROFILE_RECORD_OFFSET: Final[int] = BLOCK_SIZE  # 0x50, right after the v2 block
+# cancfg also holds the unit serial record (dfu_config.py), which must start past this one.
+assert PROFILE_RECORD_OFFSET + PROFILE_RECORD_MAX_SIZE <= SERIAL_RECORD_OFFSET  # noqa: S101
 CANCFG_IMAGE_SIZE: Final[int] = 0x1000  # the whole cancfg partition
 MAX_GPIO: Final[int] = 48  # ESP32-S3 GPIO0..GPIO48
 # 0 is the BOOT strap, 19/20 are USB D-/D+, 26..32 are flash/PSRAM on the
@@ -547,9 +559,16 @@ def describe_read_profile(record: ProfileRecord | None) -> str:
 
 
 def build_cancfg_image(
-    config_block: bytes, record: ProfileRecord, version: ProfileVersion = 1
+    config_block: bytes,
+    record: ProfileRecord,
+    version: ProfileVersion = 1,
+    serial_record: bytes = b"",
 ) -> bytes:
     """Return the 4 KB cancfg image: ``config_block`` at 0x00, the record at 0x50, then 0xFF.
+
+    A ``serial_record`` (a 44-byte unit serial record, built or read off a board) is laid
+    out at ``dfu_config.SERIAL_RECORD_OFFSET`` unchecked; without one the image is the same
+    bytes as before the unit serial record existed.
 
     Raises:
         BoardProfileError: if ``config_block`` is not an 80-byte v2 block.
@@ -558,4 +577,6 @@ def build_cancfg_image(
     if len(config_block) != BLOCK_SIZE:
         raise BoardProfileError(f"config block must be {BLOCK_SIZE} bytes, got {len(config_block)}")
     image = config_block + encode_profile_record(record, version)
+    if serial_record:
+        image = with_serial_record(image, serial_record)
     return image.ljust(CANCFG_IMAGE_SIZE, _PAD_BYTE)

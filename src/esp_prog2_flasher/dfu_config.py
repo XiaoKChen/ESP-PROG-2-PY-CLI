@@ -7,22 +7,25 @@ partition; cli.py and app.py offer the names. parse_config_block decodes a block
 from a device exactly as the firmware's dfu_config_parse/dfu_config_can_ids do.
 
 It also encodes and decodes the 44-byte unit serial record: a per-board serial text (e.g.
-A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base, so
-the block stays v2 and a reader that does not know the record just ignores it.
-build_config_image and with_serial_record lay out both for the RA4M1 data flash.
+A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base (the
+RA4M1's CONFIG_ADDRESS, or the start of an ESP32-S3 board's cancfg partition), so the block
+stays v2 and a reader that does not know the record just ignores it. build_config_image lays
+out both for the RA4M1 data flash; with_serial_record places the record for either target.
 
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
              the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout
              and its offset, the RA4M1 data-flash image that holds block and record, the rule
              a new serial must pass (validate_serial), the unit naming scheme it is checked
-             against (serial_follows_scheme), and the last bootloader release that does not
-             report the serial (LAST_RELEASE_WITHOUT_SERIAL).
+             against (serial_follows_scheme), and the last RA4M1 bootloader and ESP32 updater
+             releases that do not report the serial (LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
+             LAST_ESP32_RELEASE_WITHOUT_SERIAL).
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
              text and the decoder's fallback); reading the block off a device (flasher.py);
              which flash paths write a serial, and keeping the one already on a board
-             (flasher.py, cli.py).
+             (flasher.py, cli.py); the ESP32 cancfg image the record shares with the
+             board-profile record (board_profile.py).
 Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS and field limits
              are shared byte-for-byte with the bootloader that reads this block. Do not change
              any of them without changing the bootloader too. The provisioning defaults and
@@ -56,7 +59,8 @@ Block layout v2 (little-endian, 80 bytes, every unused/tail byte padded with 0xF
                                   0xFFFF = unset → bootloader default 0x79F
     0x4C  u32       crc32         = zlib.crc32 over the first 76 bytes (0x00..0x4B)
 
-Unit serial record v1 (little-endian, 44 bytes, at config base + 0x100; RA4M1: 0x40101D00):
+Unit serial record v1 (little-endian, 44 bytes, at config base + 0x100; RA4M1: 0x40101D00,
+ESP32-S3: cancfg + 0x100):
 
     0x00  u32       magic         = 0xDF5E71A1
     0x04  u8        version       = 1
@@ -112,7 +116,8 @@ DEFAULT_BOOT_REPLY_ID: Final[int] = 0x79F  # boot→host
 
 # --- Unit serial record (its own record, apart from the block) ----------------
 # FROZEN CONTRACT — mirrored in the bootloader, like the block above.
-SERIAL_RECORD_OFFSET: Final[int] = 0x100  # from the config base (RA4M1: CONFIG_ADDRESS)
+# From the config base: the RA4M1's CONFIG_ADDRESS, or the start of an ESP32 cancfg partition.
+SERIAL_RECORD_OFFSET: Final[int] = 0x100
 SERIAL_RECORD_MAGIC: Final[int] = 0xDF5E71A1
 SERIAL_RECORD_VERSION: Final[int] = 1
 SERIAL_RECORD_SIZE: Final[int] = 44
@@ -123,11 +128,13 @@ _SERIAL_HEADER_FORMAT: Final[str] = "<IBBH"
 _SERIAL_HEADER_SIZE: Final[int] = struct.calcsize(_SERIAL_HEADER_FORMAT)  # 8
 _SERIAL_RESERVED: Final[int] = 0xFFFF
 _SERIAL_CRC_COVERAGE: Final[int] = SERIAL_RECORD_SIZE - 4  # 40
-# Not part of the contract. The last Embedded-CAN-Bootloaders C RA4M1 release that does not
-# know the record; it and every other older reader ignore the serial.
-LAST_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
+# Not part of the contract. The last Embedded-CAN-Bootloaders C RA4M1 and ESP32 releases that
+# do not know the record; they and every other older reader ignore the serial.
+LAST_RA4M1_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
+LAST_ESP32_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-esp32-v1.4.0"
 # The unit naming scheme: letter, digit, "-", three or more digits, "-", letter + "DU".
 SERIAL_SCHEME_EXAMPLE: Final[str] = "A7-1000-IDU"
+ESP32_SERIAL_SCHEME_EXAMPLE: Final[str] = "S3-001-IDU"
 # Not part of the contract. The bootloader shows the serial as the USB serial-number string,
 # and Windows ignores a USB serial number that contains a comma.
 _SERIAL_FORBIDDEN_CHAR: Final[str] = ","
@@ -471,7 +478,8 @@ def build_config_image(
 def with_serial_record(block: bytes, record: bytes) -> bytes:
     """Lay ``record`` out after ``block``: 0xFF up to ``SERIAL_RECORD_OFFSET``, then the record.
 
-    ``block`` is the 80-byte config block and ``record`` a 44-byte unit serial record,
+    ``block`` is what sits below the record: the 80-byte config block, on an ESP32 cancfg
+    image followed by the board-profile record. ``record`` is a 44-byte unit serial record,
     as built by ``build_serial_record`` or read off a board. Neither is checked here.
     """
     gap = bytes([_PAD_BYTE]) * (SERIAL_RECORD_OFFSET - len(block))

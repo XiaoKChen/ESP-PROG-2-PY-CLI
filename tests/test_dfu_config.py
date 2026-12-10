@@ -17,7 +17,8 @@ Covers:       the 80-byte block layout and CRC, name and CAN ID validation error
               magic/version/length/CRC, serial_len 0, a short read and a control or non-ASCII
               byte under a valid CRC, while still reading a comma or an outer space),
               build_config_image and with_serial_record (block, 0xFF gap, record at 0x100; the
-              unchanged 80-byte block without a serial), serial_follows_scheme, and
+              unchanged 80-byte block without a serial), serial_follows_scheme, the RA4M1
+              and ESP32 example serials (valid and in the scheme), and
               flasher.parse_partition_table / cancfg_offset_from_table.
 Not covered:  programming the block to hardware, the RA4M1 data-flash read-back, and the
               esptool reads/writes of a node's flash (flasher.py).
@@ -40,6 +41,7 @@ from esp_prog2_flasher.dfu_config import (
     DEFAULT_MANUFACTURER,
     DEVICE_CAN_IDS,
     DEVICE_NAMES,
+    ESP32_SERIAL_SCHEME_EXAMPLE,
     MAX_CAN_ID,
     MAX_SERIAL_LEN,
     MAX_STRING_LEN,
@@ -47,6 +49,7 @@ from esp_prog2_flasher.dfu_config import (
     SERIAL_RECORD_OFFSET,
     SERIAL_RECORD_SIZE,
     SERIAL_RECORD_VERSION,
+    SERIAL_SCHEME_EXAMPLE,
     UNSET_CAN_ID,
     DfuConfig,
     InvalidCanIdError,
@@ -576,6 +579,12 @@ def test_config_image_validates_names_and_ids_like_the_block() -> None:
 )
 def test_serial_in_the_unit_naming_scheme(serial: str) -> None:
     assert serial_follows_scheme(serial)
+
+
+@pytest.mark.parametrize("example", [SERIAL_SCHEME_EXAMPLE, ESP32_SERIAL_SCHEME_EXAMPLE])
+def test_the_example_serials_are_valid_and_in_the_scheme(example: str) -> None:
+    validate_serial(example)
+    assert serial_follows_scheme(example)
 
 
 @pytest.mark.parametrize(
