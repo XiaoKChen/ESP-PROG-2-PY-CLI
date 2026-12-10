@@ -20,7 +20,8 @@ Invariants:  the node flags and --flash-solo never auto-detect a port — auto-d
              just 303A:1001 ports exist (ESP-Prog-2 in download mode or a SOLO board) it lists
              them and exits 2. --serial is written only by --flash, together with the
              config block, so it is rejected without --flash, with a node flag or --flash-solo
-             (not supported there yet), and when no device is selected. The unit naming
+             (not supported there yet), with a flag that runs instead of --flash
+             (_RUN_INSTEAD_OF_FLASH), and when no device is selected. The unit naming
              scheme only warns: an off-scheme serial is still written.
 Errors:      invalid or conflicting arguments exit with code 2, as do --app-address
              without --flash-app, an empty --flash-app image, and an image or address outside the
@@ -72,6 +73,16 @@ SOLO_BOARDS: Final[dict[str, str]] = {
 # argparse neither type-converts nor choice-checks it.
 _ASK_FOR_BOARD: Final = object()
 DOWNLOAD_MODE_LABEL: Final[str] = "ESP32-S3 download mode — ESP-Prog-2 or a SOLO board"
+# The args main() acts on before --flash, in its order: each runs and returns, so a --flash
+# given with one never runs. The flag is the name with "--" and dashes.
+_RUN_INSTEAD_OF_FLASH: Final[tuple[str, ...]] = (
+    "list",
+    "detect",
+    "update_probe_fw",
+    "flash_app",
+    "flash_psoc6",
+    "flash_probe",
+)
 
 
 def _can_id(text: str) -> int:
@@ -323,6 +334,15 @@ def _exit_if_serial_misplaced(args: argparse.Namespace) -> None:
         sys.exit(2)
     if not args.flash:
         print("--serial only applies with --flash.", file=sys.stderr)
+        sys.exit(2)
+    run_instead = next((name for name in _RUN_INSTEAD_OF_FLASH if getattr(args, name)), None)
+    if run_instead is not None:
+        flag = f"--{run_instead.replace('_', '-')}"
+        print(
+            f"--serial would not be written: {flag} runs instead of --flash when both are "
+            f"given. Run --flash and --serial without {flag}.",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
 

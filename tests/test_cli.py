@@ -265,17 +265,79 @@ def test_an_empty_serial_needs_no_device(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert [(call["product"], call["serial"]) for call in calls] == [(None, None)]
 
 
-@pytest.mark.parametrize("mode", [[], ["--detect"], ["--flash-app", "app.bin"]])
-def test_serial_without_flash_exits_2_before_touching_hardware(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: list[str]
+def _runs_instead(flag: str) -> str:
+    return (
+        f"--serial would not be written: {flag} runs instead of --flash when both are given. "
+        f"Run --flash and --serial without {flag}.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ([], "--serial only applies with --flash.\n"),
+        (["--detect"], "--serial only applies with --flash.\n"),
+        (["--flash-app", "app.bin"], "--serial only applies with --flash.\n"),
+        # main() acts on each of these before --flash and returns, so --flash never runs.
+        (["--flash", "--list"], _runs_instead("--list")),
+        (["--flash", "--detect"], _runs_instead("--detect")),
+        (["--flash", "--update-probe-fw"], _runs_instead("--update-probe-fw")),
+        (["--flash", "--flash-app", "app.bin"], _runs_instead("--flash-app")),
+        (["--flash", "--flash-psoc6"], _runs_instead("--flash-psoc6")),
+        (["--flash", "--flash-probe"], _runs_instead("--flash-probe")),
+        # With several, the one named is the one that would run.
+        (["--flash", "--flash-probe", "--detect"], _runs_instead("--detect")),
+    ],
+    ids=[
+        "no-mode",
+        "detect",
+        "flash-app",
+        "flash-and-list",
+        "flash-and-detect",
+        "flash-and-update-probe-fw",
+        "flash-and-flash-app",
+        "flash-and-flash-psoc6",
+        "flash-and-flash-probe",
+        "flash-and-two-others",
+    ],
+)
+def test_serial_that_no_flash_would_write_exits_2_before_touching_hardware(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: list[str],
+    error: str,
 ) -> None:
-    for name in ("flash", "detect", "flash_app"):
+    for name in (
+        "flash",
+        "list_probes",
+        "detect",
+        "download_probe_firmware",
+        "flash_app",
+        "flash_psoc6",
+        "flash_probe",
+        "find_probe_serial",
+    ):
         monkeypatch.setattr(flasher, name, _fail_if_called)
-    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *mode, "--serial", SERIAL])
+    argv = [*mode, "--product", "IDU Controller", "--serial", SERIAL]
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
-    assert capsys.readouterr().err == "--serial only applies with --flash.\n"
+    assert capsys.readouterr().err == error
+
+
+def test_an_empty_serial_does_not_refuse_a_flag_that_runs_instead_of_flash(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --serial "" asks for nothing to be written, so there is nothing to lose.
+    monkeypatch.setattr(flasher, "flash", _fail_if_called)
+    detected = flasher.DetectResult(flasher.TargetState.CONNECTED_BLANK, "RA4M1 blank (test)")
+    monkeypatch.setattr(flasher, "detect", lambda **_kwargs: detected)
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", "--flash", "--detect", "--serial", ""])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "RA4M1 blank (test)\n"
 
 
 @pytest.mark.parametrize(
