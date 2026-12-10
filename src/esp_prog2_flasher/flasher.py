@@ -47,6 +47,9 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              record v2 is written only where the updater reads it: by flash_solo when the
              bundle's version is at least PROFILE_V2_MIN_BUNDLE_VERSION, by provision_node
              when the node already holds a valid v2 record; v1 everywhere else.
+             A unit serial record is written only by flash and only together with the config
+             block (both sit in one data-flash erase block): never by write_dfu_config, and
+             not yet on the ESP32 paths.
 Concurrency: calls block until hardware I/O finishes; progress and log callbacks fire on the
              calling thread, so the TUI runs these functions in worker threads.
 Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also when a running
@@ -55,6 +58,8 @@ Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also 
              missing or unfetchable SOLO bundle); FileNotFoundError for a missing image;
              AppRangeError for an empty RA4M1 app image or an address or size outside the
              bootloader's app range, raised before any hardware is touched;
+             SerialRefusedError for a serial with no config block to go with, also raised
+             before any hardware is touched;
              InvalidNameError/InvalidCanIdError from dfu_config and InvalidProfileError from
              board_profile are raised before any hardware is touched.
 Depends on:  dfu_config.py, board_profile.py; pyocd, esptool, pyserial, intelhex and
@@ -92,7 +97,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
-from .dfu_config import DEFAULT_MANUFACTURER
+from .dfu_config import DEFAULT_MANUFACTURER, LAST_RELEASE_WITHOUT_SERIAL
 
 if TYPE_CHECKING:
     from intelhex import IntelHex
@@ -223,6 +228,10 @@ class FlashFailedError(FlasherError):
 
 class AppRangeError(FlasherError):
     """Raised when an RA4M1 app image is empty or outside its bootloader's app range."""
+
+
+class SerialRefusedError(FlasherError):
+    """Raised when a unit serial is given but no config block is written to go with it."""
 
 
 class BundleError(FlasherError):
@@ -443,6 +452,7 @@ def flash(
     product: str | None = None,
     boot_cmd_id: int | None = None,
     boot_reply_id: int | None = None,
+    serial: str | None = None,
 ) -> None:
     """Program ``hex_path`` to the RA4M1 target and reset it. Raises on failure.
 
@@ -450,7 +460,9 @@ def flash(
     also written to the data flash in the same session (after the bootloader hex,
     before the final reset), optionally carrying a per-device ``boot_cmd_id`` /
     ``boot_reply_id`` CAN ID pair. Omit the names to leave the board on the
-    bootloader's compiled-in defaults.
+    bootloader's compiled-in defaults. A ``serial`` (this board's text; ``None`` or
+    ``""`` = none) adds the unit serial record after the block, in the same write
+    and read-back; it is refused (``SerialRefusedError``) without the names.
     """
     from intelhex import IntelHex
     from pyocd.flash.file_programmer import FileProgrammer
@@ -459,8 +471,8 @@ def flash(
     if not hex_path.is_file():
         raise FileNotFoundError(f"Firmware file not found: {hex_path}")
 
-    # Fail fast on bad names/IDs before touching hardware.
-    config_block = _config_block_or_none(manufacturer, product, boot_cmd_id, boot_reply_id)
+    # Fail fast on bad names/IDs/serial before touching hardware.
+    config_block = _config_block_or_none(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
 
     def _log(msg: str) -> None:
         if log is not None:
@@ -498,6 +510,11 @@ def flash(
         programmer.program(str(hex_path))
         if config_block is not None:
             _program_config_block(session, config_block, _log)
+            if serial:
+                _log(
+                    "The unit serial is reported only by bootloaders that know its record "
+                    f"(C RA4M1 after {LAST_RELEASE_WITHOUT_SERIAL}); older ones ignore it."
+                )
         _log("Resetting target")
         session.target.reset()
         _log("Done.")
@@ -739,24 +756,36 @@ def _config_block_or_none(
     product: str | None,
     boot_cmd_id: int | None = None,
     boot_reply_id: int | None = None,
+    serial: str | None = None,
 ) -> bytes | None:
     """Build the DFU config block, or ``None`` when no names are given.
 
+    With a ``serial`` the bytes also hold the unit serial record after the block
+    (``dfu_config.build_config_image``).
+
     Raises:
-        InvalidNameError: if only one name is supplied or a name violates the
-            frozen contract.
+        InvalidNameError: if only one name is supplied or a name or the serial
+            violates the frozen contract.
         InvalidCanIdError: if the boot CAN ID pair is half-specified or out of
             range. Both are surfaced at the entry point, not mid-flash.
+        SerialRefusedError: if a serial is given without the names. The record shares
+            the block's data-flash erase block, so it is only written with the block.
     """
-    from .dfu_config import InvalidNameError, build_config_block
+    from .dfu_config import InvalidNameError, build_config_image
 
     if manufacturer is None and product is None:
+        if serial:
+            raise SerialRefusedError(
+                "A unit serial is only written together with the DFU config block, and no "
+                "block is written without a device. Select a device (manufacturer and "
+                "product), or leave the serial out."
+            )
         return None
     if manufacturer is None or product is None:
         raise InvalidNameError(
             "manufacturer and product must be provided together (or both omitted)."
         )
-    return build_config_block(manufacturer, product, boot_cmd_id, boot_reply_id)
+    return build_config_image(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
 
 
 def _program_config_block(session: Session, block: bytes, log: LogCallback) -> None:

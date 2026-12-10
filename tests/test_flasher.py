@@ -30,6 +30,12 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               flash_app (pyOCD faked) programming the file's bytes at the given base with a
               sector erase, then sector-erasing the metadata block at 0x4000 but not at 0x8000
               nor when the image reaches the block,
+              flash refusing a unit serial with no config block to go with, and rejecting an
+              invalid serial, each before any probe is chosen and before it logs anything;
+              flash (pyOCD faked) programming and reading back the 300-byte block-plus-record
+              image at CONFIG_ADDRESS with a serial (the bundled bootloader included) and the
+              80-byte block alone without one, and logging who reports the serial; the ESP32
+              paths and write_dfu_config taking no serial,
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -42,6 +48,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import inspect
 import io
 import json
 import struct
@@ -65,7 +72,17 @@ from esp_prog2_flasher.board_profile import (
     ProfileVersion,
     build_cancfg_image,
 )
-from esp_prog2_flasher.dfu_config import DEFAULT_MANUFACTURER, InvalidNameError
+from esp_prog2_flasher.dfu_config import (
+    BLOCK_SIZE,
+    CONFIG_ADDRESS,
+    DEFAULT_MANUFACTURER,
+    LAST_RELEASE_WITHOUT_SERIAL,
+    SERIAL_RECORD_OFFSET,
+    SERIAL_RECORD_SIZE,
+    InvalidNameError,
+    build_config_block,
+    build_serial_record,
+)
 from esp_prog2_flasher.flasher import (
     APP_BASE_ADDRESS,
     DEFAULT_BAUD_RATE,
@@ -86,6 +103,7 @@ from esp_prog2_flasher.flasher import (
     ProgressCallback,
     Ra4m1MetadataAction,
     SerialPortInfo,
+    SerialRefusedError,
     _check_metadata_sector,
     _enter_node_download_mode,
     _esptool_command,
@@ -1278,6 +1296,148 @@ def test_flash_app_programs_the_image_then_erases_the_metadata_block_only_when_i
 
     assert events == [("program", "bin", base_address, data, "sector"), *after_program]
     assert logged[0] == "Keeping the bootloader below 0x4000."
+
+
+_SERIAL = "A7-000-IDU"
+
+
+def _boot_hex(tmp_path: Path) -> Path:
+    """A small bootloader image: four bytes at address 0."""
+    image = tmp_path / "bootloader.hex"
+    image.write_text(":0400000001020304F2\n:00000001FF\n", encoding="ascii")
+    return image
+
+
+def _fail_if_probed(*args: object, **kwargs: object) -> None:
+    pytest.fail("flash reached the probe despite a serial it must refuse")
+
+
+def test_flash_refuses_a_serial_without_a_config_block_before_choosing_a_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flasher, "_choose_raw", _fail_if_probed)
+    logged: list[str] = []
+
+    with pytest.raises(SerialRefusedError, match="no block is written without a device") as refusal:
+        flasher.flash(_boot_hex(tmp_path), serial=_SERIAL, log=logged.append)
+    assert isinstance(refusal.value, FlasherError)
+    assert _SERIAL not in str(refusal.value)  # the message ends up in the TUI's saved Recent runs
+    assert logged == []
+
+
+def test_flash_rejects_an_invalid_serial_before_choosing_a_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flasher, "_choose_raw", _fail_if_probed)
+    logged: list[str] = []
+
+    with pytest.raises(InvalidNameError, match="serial"):
+        flasher.flash(
+            _boot_hex(tmp_path),
+            manufacturer=DEFAULT_MANUFACTURER,
+            product="IDU Controller",
+            serial="A7-000-IDÜ",
+            log=logged.append,
+        )
+    assert logged == []
+
+
+def _flash_with_fake_pyocd(
+    monkeypatch: pytest.MonkeyPatch, hex_path: Path, serial: str | None
+) -> tuple[list[tuple[int, bytes]], list[tuple[int, int]], list[str]]:
+    """Run flasher.flash for "Acme"/"Widget-1" against a faked pyOCD.
+
+    Returns the data-flash writes as (address, bytes), the read-backs as (address, size)
+    and the log lines. The fake target reads back whatever was last written.
+    """
+    written: list[tuple[int, bytes]] = []
+    read_back: list[tuple[int, int]] = []
+    logged: list[str] = []
+
+    class FakeProgrammer:
+        def __init__(self, _session: object, **_kwargs: object) -> None:
+            pass
+
+        def program(self, _file: str) -> None:
+            pass
+
+    class FakeLoader:
+        def __init__(self, _session: object, **_kwargs: object) -> None:
+            pass
+
+        def add_data(self, address: int, data: bytes) -> None:
+            written.append((address, bytes(data)))
+
+        def commit(self) -> None:
+            pass
+
+    def read_memory_block8(address: int, size: int) -> list[int]:
+        read_back.append((address, size))
+        return list(written[-1][1])
+
+    target = SimpleNamespace(
+        reset_and_halt=lambda: None,
+        reset=lambda: None,
+        write_memory=lambda *_args, **_kwargs: None,
+        read_memory_block8=read_memory_block8,
+    )
+    session = SimpleNamespace(open=lambda: None, close=lambda: None, target=target)
+    monkeypatch.setattr(flasher, "_choose_raw", lambda _id: SimpleNamespace(unique_id="fake"))
+    monkeypatch.setattr(flasher, "_open_session", lambda _probe, _frequency: session)
+    monkeypatch.setattr("pyocd.flash.file_programmer.FileProgrammer", FakeProgrammer)
+    monkeypatch.setattr("pyocd.flash.loader.FlashLoader", FakeLoader)
+
+    flasher.flash(
+        hex_path,
+        manufacturer="Acme",
+        product="Widget-1",
+        boot_cmd_id=0x700,
+        boot_reply_id=0x701,
+        serial=serial,
+        log=logged.append,
+    )
+    return written, read_back, logged
+
+
+@pytest.mark.parametrize("bundled", [False, True], ids=["another-image", "bundled-bootloader"])
+def test_flash_writes_and_verifies_the_block_and_the_serial_record_in_one_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundled: bool
+) -> None:
+    hex_path = flasher.find_default_hex() if bundled else _boot_hex(tmp_path)
+    assert hex_path is not None
+
+    written, read_back, logged = _flash_with_fake_pyocd(monkeypatch, hex_path, _SERIAL)
+
+    block = build_config_block("Acme", "Widget-1", 0x700, 0x701)
+    gap = b"\xff" * (SERIAL_RECORD_OFFSET - BLOCK_SIZE)
+    image = block + gap + build_serial_record(_SERIAL)
+    assert len(image) == SERIAL_RECORD_OFFSET + SERIAL_RECORD_SIZE == 300
+    assert written == [(CONFIG_ADDRESS, image)]
+    assert read_back == [(CONFIG_ADDRESS, len(image))]
+    # An older bootloader ignores the record, so the flash says who reports the serial.
+    serial_lines = [line for line in logged if "unit serial" in line]
+    assert len(serial_lines) == 1 and LAST_RELEASE_WITHOUT_SERIAL in serial_lines[0]
+    assert logged.index("DFU config verified.") < logged.index(serial_lines[0])
+
+
+@pytest.mark.parametrize("serial", [None, ""])
+def test_flash_without_a_serial_writes_the_80_byte_block_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str | None
+) -> None:
+    written, read_back, logged = _flash_with_fake_pyocd(monkeypatch, _boot_hex(tmp_path), serial)
+
+    assert written == [(CONFIG_ADDRESS, build_config_block("Acme", "Widget-1", 0x700, 0x701))]
+    assert read_back == [(CONFIG_ADDRESS, BLOCK_SIZE)]
+    assert not [line for line in logged if "unit serial" in line]
+
+
+@pytest.mark.parametrize(
+    "function", [flasher.provision_node, flasher.flash_solo, flasher.write_dfu_config]
+)
+def test_only_the_ra4m1_bootloader_flash_takes_a_serial(function: Callable[..., object]) -> None:
+    # Writing the record into a node's cancfg partition is a later change.
+    assert "serial" not in inspect.signature(function).parameters
+    assert "serial" in inspect.signature(flasher.flash).parameters
 
 
 # Pins release c-cpp-ra4m1-v1.2.0 of Embedded-CAN-Bootloaders: sha256 over the segment data in
