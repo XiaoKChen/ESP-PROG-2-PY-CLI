@@ -662,7 +662,7 @@ before esptool first runs.
 - `--bundle-tag` needs the [GitHub CLI](https://cli.github.com/) (`gh auth
   login`). A tag that is not published yet fails with a clear "not found"
   error; pass `--bundle` instead.
-- The default release is `c-cpp-esp32-v1.3.0` (`DEFAULT_SOLO_BUNDLE_TAG` in
+- The default release is `c-cpp-esp32-v1.4.0` (`DEFAULT_SOLO_BUNDLE_TAG` in
   `flasher.py`). `--bundle-tag c-cpp-esp32-v1.2.1` still installs the older
   bundle; the tool then writes record v1, so the ODU gets no early holds or
   fan-off writes. A board's app must use `can-update-esp32` v1.3.0 or later
