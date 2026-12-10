@@ -179,7 +179,7 @@ browser.
 
 | Target | The wizard asks |
 |---|---|
-| RA4M1 bootloader | the `.hex` (bundled `bootloader-uno_r4.hex` by default); the USB device: *Keep bootloader default* (no config block), a known device (its CAN IDs are fixed from the board table) or *Custom…* (a name and an optional CAN ID pair, both or neither); the USB manufacturer; with a device, the unit serial (blank = none; see [Unit serial](#unit-serial)) |
+| RA4M1 bootloader | the `.hex` (bundled `bootloader-uno_r4.hex` by default); the USB device: *Keep bootloader default* (no config block), a known device (its CAN IDs are fixed from the board table) or *Custom…* (a name and an optional CAN ID pair, both or neither); the USB manufacturer; with a device, the unit serial (blank = none, and a serial already on the board is kept; see [Unit serial](#unit-serial)) |
 | RA4M1 application | the `.bin`. The TUI always writes it at `0x4000`; a board still on the first 32 KB Embassy bootloader needs the headless `--flash-app … --app-address 0x8000` instead |
 | PSoC 6 | the `.hex` (the bundled full image by default); see [below](#psoc-6-idu-radar) |
 | SOLO board | the board's own port, picked from the detected ports (the ESP-Prog-2 bridge is marked as not a SOLO board) or typed; the bundle source. The app, migrate flag and manufacturer come from `/ a`, `/ m` and `/ e` |
@@ -195,7 +195,8 @@ the chip or board, the image(s), the address range or layout, for an RA4M1
 application what happens to the bootloader's metadata block at `0x3F800`
 (erased, or overwritten by the image) and, for config writes, the
 manufacturer, product and CAN IDs, plus the RA4M1 unit serial (flagged when
-it is not in the standard form). **`y`** starts the write,
+it is not in the standard form; left blank, the row says a serial already on
+the board is kept). **`y`** starts the write,
 **`n`** or **`esc`** cancels. An application image outside the bootloader's app
 range (or empty) shows a **Refused** row instead, and `y` does nothing: only
 `n` or `esc` leaves. Reading a config, detecting and downloading the
@@ -303,14 +304,27 @@ decimal, `0x000..0x7FF`). Omit both to keep the bootloader defaults
 
 `--serial TEXT` writes a per-board serial (e.g. `A7-000-IDU`, `A7-1000-IDU`,
 `A7-999999-ODU`) alongside the config block, so the bootloader can report which
-unit a board is. It is free text: up to 32 printable ASCII characters.
+unit a board is. It is free text: up to 32 printable ASCII characters, with no
+space at either end and no comma (the bootloader shows the serial as the USB
+serial-number string, and Windows ignores a USB serial number that has a
+comma). The same rule applies to `--serial`, the prompt and the TUI.
 
 - **A separate record.** The serial goes in its own 44-byte *unit serial
   record* at the config base + `0x100` (`0x40101D00` on the RA4M1). The device
   config block is not changed by it: it stays the 80-byte v2 block every
-  bootloader reads. Without a serial `--flash` writes exactly what it wrote
-  before; with one it writes the block, `0xFF` up to `0x100` and the record
-  (300 bytes) in one step, and verifies all of it by read-back.
+  bootloader reads. On a board with no serial, `--flash` without one writes
+  exactly what it wrote before; with a serial it writes the block, `0xFF` up
+  to `0x100` and the record (300 bytes) in one step, and verifies all of it by
+  read-back.
+- **A serial on the board is kept.** The block and the record share one 1 KB
+  data-flash erase block, so every config write rewrites both. Before it
+  writes, `--flash` (and the TUI's bootloader flash) reads the record already
+  on the board: with no new serial it writes a valid one back unchanged and
+  logs `Keeping the unit serial already on the board: …`; a new serial
+  replaces it, and the log names the one it replaced. A record that cannot be
+  read or is not valid counts as no serial. Nothing clears a serial: write a
+  new one over it. A flash with no device writes no config block and leaves
+  the data flash alone.
 - **Who reports it.** Only a bootloader that knows the record: the C RA4M1
   bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`.
   An older one (the bundled `c-cpp-ra4m1-v1.2.0` included) ignores the record
@@ -319,13 +333,16 @@ unit a board is. It is free text: up to 32 printable ASCII characters.
 - **`--flash` only, for now.** `--serial` is rejected (exit `2`) without
   `--flash` and with `--provision-node`, `--read-node-config` or `--flash-solo`:
   writing the record into an ESP32-S3 board's `cancfg` partition is not
-  supported yet.
+  supported yet. It is also rejected when `--flash` comes with a flag that
+  runs instead of it (`--list`, `--detect`, `--update-probe-fw`, `--flash-app`,
+  `--flash-psoc6`, `--flash-probe`), because the serial would not be written.
 - **It needs a device.** The record is only written together with the config
   block, so `--serial` without a device (`--product`, or one picked at the
   prompt) exits `2`.
 - **Prompt.** When the device is picked at the interactive prompt and `--serial`
-  was not given, `--flash` asks for the serial once (blank = none).
-  `--serial ""` means no serial and skips that question.
+  was not given, `--flash` asks for the serial once (blank, or Ctrl+Z / Ctrl+D,
+  = none). `--serial ""` means no new serial and skips that question. With
+  `--product` on the command line nothing is asked.
 - **Naming scheme.** The standard form is one uppercase letter, one digit, `-`,
   three or more digits, `-`, one uppercase letter and `DU`. Any other text
   prints a warning on stderr and is still written as given.
@@ -571,7 +588,7 @@ first runs.
    the target. If a device was given, it also writes the encoded config block
    (DFU names + boot CAN ID pair) to the target's data flash (`0x40101C00`)
    before the reset, followed by the unit serial record at `0x40101D00` when a
-   serial is given.
+   serial is given or the board already has one (it is read first and kept).
 4. **Flash application** — programs an app `.bin` at the application base address
    (`0x4000` by default, overridable with `--app-address`) via pyOCD's `FileProgrammer`, then resets.
    A `.bin` carries no load address, so the base address is supplied explicitly;
