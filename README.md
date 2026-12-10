@@ -154,8 +154,8 @@ The TUI remembers its choices between launches in one JSON file per user:
   `── Recent ──` at the top of the file browser. Nothing sensitive is stored.
   A unit serial is never saved: it belongs to one board, so every RA4M1
   bootloader flash, SOLO flash and SOLO provision asks for it again, starting
-  blank. A SOLO config read shows the board's serial in the session log only;
-  its saved result just says where to find it.
+  blank. A SOLO config read shows the board's serial in the status line and
+  the session log only; its saved result just says `unit serial: set`.
 - **When:** written atomically after every edit, confirmed run or fold, and on
   quit. Headless flags never read or write it.
 - **Bad or moved files:** a saved path that no longer exists falls back to its
@@ -198,8 +198,9 @@ the chip or board, the image(s), the address range or layout, for an RA4M1
 application what happens to the bootloader's metadata block at `0x3F800`
 (erased, or overwritten by the image) and, for config writes, the
 manufacturer, product and CAN IDs, plus the unit serial (flagged when
-it is not in the standard form; left blank, the row says a serial already on
-the board is kept). **`y`** starts the write,
+it is not in the standard form, and on a SOLO board when it is longer than the
+31 characters the updater shows over USB; left blank, the row says a serial
+already on the board is kept). **`y`** starts the write,
 **`n`** or **`esc`** cancels. An application image outside the bootloader's app
 range (or empty) shows a **Refused** row instead, and `y` does nothing: only
 `n` or `esc` leaves. Reading a config, detecting and downloading the
@@ -333,15 +334,37 @@ prompt and the TUI on every target.
   ESP32-S3, so every config write rewrites both. Before it writes or erases
   anything, each of them (and its TUI twin) reads the record already
   on the board: with no new serial it writes a valid one back unchanged and
-  logs `Keeping the unit serial already on the board: …`; a new serial
-  replaces it and the log says `The new unit serial replaces the one already
-  on the board: …`. A record that cannot be read or is not valid counts as no
-  serial, and so does whatever a blank board or a stock layout holds at that
-  offset: only the record's magic and a matching CRC32 make a serial. (One
-  exception: `--provision-node` for a SOLO product still fails when that read
-  fails, because the same read tells it the board-profile record version.)
-  Nothing clears a serial: write a new one over it. A flash with no device
-  writes no config block and leaves the data flash alone.
+  logs `Keeping the unit serial already on the board: "B2-123-ODU"`; a new
+  serial replaces it and the log says `The new unit serial replaces the one
+  already on the board: "B2-123-ODU"`. The board's serial is always shown in
+  double quotes, so one that reads `none` or has a space at an end cannot be
+  mistaken. A record that is not valid counts as no serial, and so does
+  whatever a blank board or a stock layout holds at that offset: only the
+  record's magic and a matching CRC32 make a serial. Nothing clears a serial:
+  write a new one over it. A flash with no device writes no config block and
+  leaves the data flash alone.
+- **When the record cannot be read.** The two targets differ on purpose.
+  - *RA4M1:* the flash goes on and logs `Could not read the unit serial record
+    on the board: treating it as having none.` The read is an SWD read in the
+    session that has just programmed the bootloader, so it does not abort it.
+  - *ESP32-S3:* the read is tried once more. If it fails again and no
+    `--serial` was given, the run stops **before anything is erased or
+    written** (exit `1`): `The unit serial record on the board could not be
+    read, so a serial already on the board would be erased; nothing was erased
+    or written. Rerun, or give a unit serial (--serial) to write one
+    regardless.` The board stays in download mode, as after any other early
+    failure. With `--serial` the record is replaced anyway, so the write goes
+    on after one line: `WARNING: could not read the unit serial record on the
+    board; the new unit serial is written regardless and replaces any serial
+    already there`. `--provision-node` for a SOLO product fails on the first
+    failed read with or without `--serial`, because the same read tells it
+    the board-profile record version.
+- **If a write fails part-way.** On an ESP32-S3 board, when a step fails
+  between the first erase and the verified read-back while the board's own
+  serial was being kept, the board may have lost it. The log (never the error
+  message) then ends with `WARNING: this write failed after its erase began,
+  so the unit serial the board held may be gone; rerun with --serial
+  "B2-123-ODU" to write it back`.
 - **Who reports it.** Only firmware that knows the record: the C RA4M1
   bootloader from Embedded-CAN-Bootloaders releases after `c-cpp-ra4m1-v1.2.0`,
   and the ESP32 updater from releases after `c-cpp-esp32-v1.4.0`, which reports
@@ -349,11 +372,17 @@ prompt and the TUI on every target.
   `c-cpp-ra4m1-v1.2.0` and the default `c-cpp-esp32-v1.4.0` bundle included)
   ignores the record and keeps using the block's names and CAN IDs, so no
   newer `--hex` or bundle is needed to write a serial; the log names who
-  reports it.
+  reports it. On the ESP32-S3 that line (`The unit serial is reported by ESP32
+  updaters newer than c-cpp-esp32-v1.4.0; older ones ignore it.`) comes first,
+  before the board is touched.
 - **31 characters over USB on the ESP32.** The ESP32 updater's USB serial
-  number carries 31 characters. A 32-character serial is written in full and
-  CAN reports all of it, but its last character is missing from the USB
-  string; the write logs one warning.
+  number carries the first 31 characters. A 32-character serial is written in
+  full and CAN reports all of it, but its last character is missing from the
+  USB string. The write says so before it touches the board (`WARNING: the
+  unit serial has 32 characters and the updater's USB serial number carries
+  only the first 31, so the last 1 character will be missing there; CAN
+  reports all 32`), and the TUI's confirm row adds `(USB will not show its
+  last 1 character)`.
 - **Where it applies.** `--serial` is rejected (exit `2`) without `--flash`,
   `--provision-node` or `--flash-solo`, and with `--read-node-config`, which
   only reads. It is also rejected when one of the three comes with a flag that
@@ -422,7 +451,14 @@ uv run esp-prog2-flasher --read-node-config --port COM7
   into, so `--provision-node` first reads the start of `cancfg`: without
   `--serial` a valid record already there is written back byte for byte, and a
   new serial replaces it. With no record to write or keep, a non-SOLO product
-  still gets the 80-byte block alone.
+  still gets the 80-byte block alone. If that read fails twice and no
+  `--serial` was given, nothing is written (see [Unit serial](#unit-serial)).
+- For a non-SOLO product only the block and the unit serial record are written
+  back into that erased sector, so a board-profile record the node holds is
+  erased and its updater falls back to the default pins with no safe holds.
+  When the read finds a valid one, the log says so before the write:
+  `WARNING: this write erases the board-profile record on the board (its TWAI
+  pins and safe pin holds); the updater will use its defaults`.
 - The `cancfg` offset comes from the node's partition table at `0x8000`.
   With no valid table there (e.g. blank flash) it falls back to `0x11000`. A
   valid table without a `cancfg` partition is an error, because the node
@@ -436,8 +472,11 @@ uv run esp-prog2-flasher --read-node-config --port COM7
   I2C safe writes when it has them, e.g. `..., hold-HIGH mask 0x200000, I2C SDA
   GPIO8 SCL GPIO9 @ 0x2C: 0x30=0x00 0x40=0x00 ...`. The TUI's `/ r` shows the same.
   The same read covers the unit serial record: the last line is
-  `Unit serial: S3-001-IDU`, or `Unit serial: none` when the record is absent
-  or invalid. `--serial` is rejected with `--read-node-config`.
+  `Unit serial: "S3-001-IDU"` (the board's text, in double quotes), or a bare
+  `Unit serial: none` when the record is absent or invalid. `--serial` is
+  rejected with `--read-node-config`. A manufacturer or product byte on the
+  board that is not printable ASCII (a control character, say) is printed as
+  `?`.
 - Both keep the chip in download mode between esptool runs (`--after no-reset`)
   and end with the same watchdog reset as `--flash-solo`, so the board reboots
   into its firmware once, at the end.
@@ -456,11 +495,22 @@ TUI) then move it there themselves:
   MAC with colons (`94:A9:90:F0:DB:1C`). The tool follows the board to that
   port by its MAC (never by VID:PID alone), logs `COM71 -> ROM download port
   COM63`, and runs every esptool step there.
+- **Updater newer than `c-cpp-esp32-v1.4.0` on a board with a unit serial:**
+  its USB serial is the unit serial (`S3-001-IDU`), not the MAC. Any Espressif
+  (`303A`) port whose USB serial is neither form of the MAC is taken as such a
+  board and gets the same 1200-baud touch. The ROM port still reports the MAC,
+  which the unit serial does not tell, so the tool follows the board to the
+  one `303A:1001` port that was **not there before the touch**. If two new
+  ones appear at once it stops (`Several boards entered ROM download mode at
+  once ... Connect one board only, then rerun.`) instead of guessing.
 - **Already in ROM download mode** (serial with colons): used as given.
+- **Any other port** (no USB serial, or not an Espressif device): used as
+  given, never touched.
 - **Blank board, or an updater older than v1.2.1:** nothing answers the touch.
   After 10 s the tool stops before esptool runs: hold **BOOT** while plugging
   the board in (or resetting it), then rerun with the download-mode port,
-  which has a different COM number.
+  which has a different COM number. The error names the port only; USB
+  serials and MACs appear in the log lines, never in an error message.
 
 ## SOLO boards (ESP32-S3)
 
@@ -576,8 +626,10 @@ Flash sequence, each step one esptool run:
 
 1. Read the first 300 bytes at `0x11000` for a unit serial record already on
    the board. The erase and the write below both wipe it, so it is read first.
-   A failed read, an invalid record, or whatever a blank or stock board holds
-   there counts as no serial and never stops the flash.
+   An invalid record, or whatever a blank or stock board holds there, counts
+   as no serial. A failed read is tried once more; if it fails again the
+   flash stops here, before anything is erased, unless `--serial` gives a new
+   serial to write (see [Unit serial](#unit-serial)).
 2. With `--migrate-stock`, and always for `interaction` (node-16MB): erase
    `0x10000..0x1FFFF`.
 3. One `write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`:
@@ -622,8 +674,9 @@ before esptool first runs.
   `.bin` (`/ a`), migrate-stock (`/ m`) and manufacturer (`/ e`) are set from the
   dashboard and shown in the summary. `/ n` writes only the preset's cancfg like
   `--provision-node` and asks for the port and the unit serial; `/ r` shows the
-  decoded block or "unprovisioned" like `--read-node-config`, and writes the
-  board's unit serial to the session log (`/ l`).
+  decoded block or "unprovisioned" like `--read-node-config`, with the board's
+  unit serial in the status line and the session log (`/ l`); the saved Recent
+  row only says `unit serial: set` or `unit serial: none`.
 
 ## What it does
 
