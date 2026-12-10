@@ -6,21 +6,34 @@ boundary. flasher.py programs the result to CONFIG_ADDRESS (RA4M1) or a node's c
 partition; cli.py and app.py offer the names. parse_config_block decodes a block read back
 from a device exactly as the firmware's dfu_config_parse/dfu_config_can_ids do.
 
+It also encodes and decodes the 44-byte unit serial record: a per-board serial text (e.g.
+A7-1000-IDU) kept apart from the block, SERIAL_RECORD_OFFSET bytes above the config base, so
+the block stays v2 and a reader that does not know the record just ignores it.
+build_config_image lays out both for the RA4M1 data flash.
+
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
-             and the provisioning defaults (DEFAULT_MANUFACTURER).
+             the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout
+             and its offset, the RA4M1 data-flash image that holds block and record, the unit
+             naming scheme a serial is checked against (serial_follows_scheme), and the last
+             bootloader release that does not report the serial (LAST_RELEASE_WITHOUT_SERIAL).
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
-             text and the decoder's fallback); reading the block off a device (flasher.py).
+             text and the decoder's fallback); reading the block off a device (flasher.py);
+             which flash paths write a serial (flasher.py, cli.py).
 Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS and field limits
              are shared byte-for-byte with the bootloader that reads this block. Do not change
              any of them without changing the bootloader too. The provisioning defaults and
              DATA_FLASH_ENABLE_ADDR are not part of the contract. The encoder writes v2 only;
              the decoder, like the firmware, also accepts a legacy v1 block (76 bytes, no CAN
-             IDs, CRC over the first 72 bytes at 0x48).
-Errors:      raises DfuConfigError subclasses: InvalidNameError for a bad name,
+             IDs, CRC over the first 72 bytes at 0x48). The unit serial record (layout, magic,
+             version, CRC, offset) is frozen the same way and never changes the block: a serial
+             adds bytes after it, and no serial leaves today's 80 bytes. The naming scheme
+             is advice, never enforced.
+Errors:      raises DfuConfigError subclasses: InvalidNameError for a bad name or serial,
              InvalidCanIdError for an out-of-range or half-specified CAN ID pair.
-             parse_config_block never raises: an invalid block decodes to None.
+             parse_config_block and parse_serial_record never raise: an invalid block or
+             record decodes to None.
 Depends on:  the standard library only.
 See also:    tests/test_dfu_config.py, flasher.py
 
@@ -38,10 +51,20 @@ Block layout v2 (little-endian, 80 bytes, every unused/tail byte padded with 0xF
     0x4A  u16       boot_reply_id boot→host CAN ID (11-bit 0x000..0x7FF);
                                   0xFFFF = unset → bootloader default 0x79F
     0x4C  u32       crc32         = zlib.crc32 over the first 76 bytes (0x00..0x4B)
+
+Unit serial record v1 (little-endian, 44 bytes, at config base + 0x100; RA4M1: 0x40101D00):
+
+    0x00  u32       magic         = 0xDF5E71A1
+    0x04  u8        version       = 1
+    0x05  u8        serial_len    (0..32; 0 = no serial)
+    0x06  u16       reserved      = 0xFFFF (ignored on read)
+    0x08  char[32]  serial        (ASCII; bytes past serial_len = 0xFF, not NUL-terminated)
+    0x28  u32       crc32         = zlib.crc32 over the first 40 bytes (0x00..0x27)
 """
 
 from __future__ import annotations
 
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -83,6 +106,24 @@ MAX_CAN_ID: Final[int] = 0x7FF  # 11-bit standard CAN identifier ceiling.
 DEFAULT_BOOT_CMD_ID: Final[int] = 0x79E  # host→boot
 DEFAULT_BOOT_REPLY_ID: Final[int] = 0x79F  # boot→host
 
+# --- Unit serial record (its own record, apart from the block) ----------------
+# FROZEN CONTRACT — mirrored in the bootloader, like the block above.
+SERIAL_RECORD_OFFSET: Final[int] = 0x100  # from the config base (RA4M1: CONFIG_ADDRESS)
+SERIAL_RECORD_MAGIC: Final[int] = 0xDF5E71A1
+SERIAL_RECORD_VERSION: Final[int] = 1
+SERIAL_RECORD_SIZE: Final[int] = 44
+# magic, version, serial_len, reserved.
+_SERIAL_HEADER_FORMAT: Final[str] = "<IBBH"
+_SERIAL_HEADER_SIZE: Final[int] = struct.calcsize(_SERIAL_HEADER_FORMAT)  # 8
+_SERIAL_RESERVED: Final[int] = 0xFFFF
+_SERIAL_CRC_COVERAGE: Final[int] = SERIAL_RECORD_SIZE - 4  # 40
+# Not part of the contract. The last Embedded-CAN-Bootloaders C RA4M1 release that does not
+# know the record; it and every other older reader ignore the serial.
+LAST_RELEASE_WITHOUT_SERIAL: Final[str] = "c-cpp-ra4m1-v1.2.0"
+# The unit naming scheme: letter, digit, "-", three or more digits, "-", letter + "DU".
+SERIAL_SCHEME_EXAMPLE: Final[str] = "A7-1000-IDU"
+_SERIAL_SCHEME: Final[re.Pattern[str]] = re.compile(r"[A-Z][0-9]-[0-9]{3,}-[A-Z]DU")
+
 # ---------------------------------------------------------------------------
 # Provisioning defaults — the values the flasher OFFERS in its CLI/TUI. NOT part
 # of the frozen block contract; safe to edit here without touching the bootloader
@@ -121,7 +162,7 @@ class DfuConfigError(Exception):
 
 
 class InvalidNameError(DfuConfigError):
-    """Raised when a manufacturer/product name fails validation at the boundary."""
+    """Raised when a manufacturer/product name or a serial fails validation at the boundary."""
 
 
 class InvalidCanIdError(DfuConfigError):
@@ -299,3 +340,98 @@ def parse_config_block(data: bytes) -> DfuConfig | None:
         boot_cmd_id=cmd_id,
         boot_reply_id=reply_id,
     )
+
+
+def validate_serial(serial: str) -> None:
+    """Check a serial text against the record contract: free text, validated like the names.
+
+    An empty serial passes: it is the caller's "no serial" case.
+
+    Raises:
+        InvalidNameError: if the serial exceeds ``MAX_STRING_LEN`` or contains a
+            byte outside printable ASCII (0x20..0x7E).
+    """
+    _validate_name("serial", serial)
+
+
+def serial_follows_scheme(serial: str) -> bool:
+    """Whether ``serial`` follows the unit naming scheme, e.g. ``A7-000-IDU``.
+
+    One uppercase letter, one digit, ``-``, three or more digits, ``-``, one
+    uppercase letter followed by ``DU``. Advice only: any valid serial is written.
+    """
+    return _SERIAL_SCHEME.fullmatch(serial) is not None
+
+
+def build_serial_record(serial: str) -> bytes:
+    """Encode the 44-byte unit serial record for a non-empty ``serial``.
+
+    Raises:
+        InvalidNameError: if the serial is empty (no serial means no record, which is
+            the caller's case), longer than ``MAX_STRING_LEN`` or not printable ASCII.
+    """
+    text = _validate_name("serial", serial)
+    if not text:
+        raise InvalidNameError("serial must not be empty: write no record for no serial")
+    header = struct.pack(
+        _SERIAL_HEADER_FORMAT,
+        SERIAL_RECORD_MAGIC,
+        SERIAL_RECORD_VERSION,
+        len(text),
+        _SERIAL_RESERVED,
+    )
+    body = header + _pad(text)
+    assert len(body) == _SERIAL_CRC_COVERAGE  # noqa: S101 — guards the frozen layout.
+
+    record = body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+    assert len(record) == SERIAL_RECORD_SIZE  # noqa: S101 — guards the frozen layout.
+    return record
+
+
+def parse_serial_record(data: bytes) -> str | None:
+    """Decode a unit serial record read from a device, or ``None`` when it holds no serial.
+
+    The record is valid only when the magic matches, the version is 1, the serial
+    length is <= 32 and the CRC32 matches. ``None`` means no record (e.g. erased
+    flash), a corrupt one, or a valid one with serial_len 0. Bytes past
+    ``SERIAL_RECORD_SIZE`` are ignored.
+    """
+    if len(data) < SERIAL_RECORD_SIZE:
+        return None
+    magic, version, serial_len, _reserved = struct.unpack_from(_SERIAL_HEADER_FORMAT, data)
+    if magic != SERIAL_RECORD_MAGIC or version != SERIAL_RECORD_VERSION:
+        return None
+    if serial_len > MAX_STRING_LEN:
+        return None
+    (stored_crc,) = struct.unpack_from("<I", data, _SERIAL_CRC_COVERAGE)
+    if zlib.crc32(data[:_SERIAL_CRC_COVERAGE]) & 0xFFFFFFFF != stored_crc:
+        return None
+    if serial_len == 0:
+        return None
+    # Like the names: the CRC authenticates the bytes, so replace rather than reject.
+    serial = data[_SERIAL_HEADER_SIZE : _SERIAL_HEADER_SIZE + serial_len]
+    return serial.decode("ascii", "replace")
+
+
+def build_config_image(
+    manufacturer: str,
+    product: str,
+    boot_cmd_id: int | None = None,
+    boot_reply_id: int | None = None,
+    serial: str | None = None,
+) -> bytes:
+    """The bytes written at the RA4M1 config base: the v2 block, plus the serial record.
+
+    Without a serial (``None`` or ``""``) this is the 80-byte block alone, exactly as
+    ``build_config_block`` returns it. With one, the block is followed by 0xFF up to
+    ``SERIAL_RECORD_OFFSET`` and then the unit serial record (300 bytes in all).
+
+    Raises:
+        InvalidNameError: if a name or the serial violates the contract.
+        InvalidCanIdError: if the ID pair is half-specified or out of range.
+    """
+    block = build_config_block(manufacturer, product, boot_cmd_id, boot_reply_id)
+    if not serial:
+        return block
+    gap = bytes([_PAD_BYTE]) * (SERIAL_RECORD_OFFSET - len(block))
+    return block + gap + build_serial_record(serial)
