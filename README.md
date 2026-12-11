@@ -255,6 +255,7 @@ uv run esp-prog2-flasher --flash --product "IDU Controller"                 # al
 uv run esp-prog2-flasher --flash --product "IDU Controller" --manufacturer "Acme"
 uv run esp-prog2-flasher --flash --product "My Custom Board" --boot-cmd-id 0x700 --boot-reply-id 0x701
 uv run esp-prog2-flasher --flash --product "IDU Controller" --serial A7-1000-IDU   # also write this board's unit serial
+uv run esp-prog2-flasher --flash --product "IDU Controller" --clear-serial        # or remove the unit serial on the board
 
 uv run esp-prog2-flasher --flash-app path/to/firmware.bin        # flash an app .bin to the RA4M1 app region (0x4000), erase the metadata block at 0x3F800
 uv run esp-prog2-flasher --flash-app path/to/firmware.bin --app-address 0x8000   # override the base address, here for a board still on the first 32 KB Embassy bootloader; skips the 0x3F800 erase (the image may still cover it); the address must be at least 0x4000 and the image must end by 0x40000, or nothing is flashed
@@ -270,10 +271,12 @@ uv run esp-prog2-flasher --update-probe-fw   # fetch official JTAG image as esp-
 
 uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar"   # ESP32-S3 CAN node config (see below)
 uv run esp-prog2-flasher --provision-node --port COM7 --product "SOLO IDU Controller" --serial S3-001-IDU   # also write this board's unit serial
+uv run esp-prog2-flasher --provision-node --port COM7 --product "SOLO IDU Controller" --clear-serial        # or remove it
 uv run esp-prog2-flasher --read-node-config --port COM7
 
 uv run esp-prog2-flasher --flash-solo idu --port COM7 --bundle path/to/bundle   # SOLO board (see below)
 uv run esp-prog2-flasher --flash-solo idu --port COM7 --serial S3-001-IDU       # also write this board's unit serial
+uv run esp-prog2-flasher --flash-solo idu --port COM7 --clear-serial            # or remove it
 ```
 
 `--freq <hz>` overrides the SWD clock for target flashing (default 1 MHz).
@@ -316,7 +319,8 @@ in the TUI's bootloader flash, SOLO flash and SOLO provision. It is free text:
 up to 32 printable ASCII characters, with no space at either end and no comma
 (the serial is shown as the USB serial-number string, and Windows ignores a USB
 serial number that has a comma). The same rule applies to `--serial`, the
-prompt and the TUI on every target.
+prompt and the TUI on every target. `--clear-serial` removes the serial
+instead (CLI only; see *Clearing it* below).
 
 - **A separate record.** The serial goes in its own 44-byte *unit serial
   record* at the config base + `0x100`: `0x40101D00` on the RA4M1, `cancfg +
@@ -340,9 +344,19 @@ prompt and the TUI on every target.
   double quotes, so one that reads `none` or has a space at an end cannot be
   mistaken. A record that is not valid counts as no serial, and so does
   whatever a blank board or a stock layout holds at that offset: only the
-  record's magic and a matching CRC32 make a serial. Nothing clears a serial:
-  write a new one over it. A flash with no device writes no config block and
-  leaves the data flash alone.
+  record's magic and a matching CRC32 make a serial. A flash with no device
+  writes no config block and leaves the data flash alone.
+- **Clearing it.** `--clear-serial` (with `--flash` and a device,
+  `--provision-node` or `--flash-solo`) removes the board's serial, so it goes
+  back to its default identity. The names, CAN IDs and board profile are
+  written exactly as without it, and the record area is left erased (`0xFF`)
+  and checked by the same read-back: `--flash` and a non-SOLO
+  `--provision-node` write the block, then `0xFF` through the record (300
+  bytes). It does not need the old record: a valid one is named first
+  (`Removing the unit serial on the board: "B2-123-ODU"`), and with none, an
+  invalid one or one that cannot be read the log says `Clearing the unit
+  serial record.` It cannot be combined with `--serial` (exit `2`), and the
+  TUI has no clear option yet.
 - **When the record cannot be read.** The two targets differ on purpose.
   - *RA4M1:* the flash goes on and logs `Could not read the unit serial record
     on the board: treating it as having none.` The read is an SWD read in the
@@ -356,9 +370,11 @@ prompt and the TUI on every target.
     failure. With `--serial` the record is replaced anyway, so the write goes
     on after one line: `WARNING: could not read the unit serial record on the
     board; the new unit serial is written regardless and replaces any serial
-    already there`. `--provision-node` for a SOLO product fails on the first
-    failed read with or without `--serial`, because the same read tells it
-    the board-profile record version.
+    already there`. `--clear-serial` goes on the same way, after `WARNING:
+    could not read the unit serial record on the board; it is cleared
+    regardless`. `--provision-node` for a SOLO product fails on the first
+    failed read with or without `--serial` or `--clear-serial`, because the
+    same read tells it the board-profile record version.
 - **If a write fails part-way.** On an ESP32-S3 board, when a step fails
   between the first erase and the verified read-back while the board's own
   serial was being kept, the board may have lost it. The log (never the error
@@ -385,19 +401,21 @@ prompt and the TUI on every target.
   only the first 31, so the last 1 character will be missing there; CAN
   reports all 32`), and the TUI's confirm row adds `(USB will not show its
   last 1 character)`.
-- **Where it applies.** `--serial` is rejected (exit `2`) without `--flash`,
-  `--provision-node` or `--flash-solo`, and with `--read-node-config`, which
-  only reads. It is also rejected when one of the three comes with a flag that
-  runs instead of it (`--list`, `--detect`, `--update-probe-fw`, `--flash-app`,
-  `--flash-psoc6`, `--flash-probe`), because the serial would not be written.
-- **It needs a device.** The record is only written together with the config
-  block, so `--flash --serial` without a device (`--product`, or one picked at
-  the prompt) exits `2`. `--provision-node` always has its `--product` and
-  `--flash-solo` its preset.
+- **Where it applies.** `--serial` and `--clear-serial` are rejected (exit `2`)
+  without `--flash`, `--provision-node` or `--flash-solo`, and with
+  `--read-node-config`, which only reads. They are also rejected when one of
+  the three comes with a flag that runs instead of it (`--list`, `--detect`,
+  `--update-probe-fw`, `--flash-app`, `--flash-psoc6`, `--flash-probe`),
+  because the serial would not be written or cleared.
+- **It needs a device.** The record is only written or cleared together with
+  the config block, so `--flash --serial` or `--flash --clear-serial` without a
+  device (`--product`, or one picked at the prompt) exits `2`.
+  `--provision-node` always has its `--product` and `--flash-solo` its preset.
 - **Prompt.** When the device is picked at the interactive prompt and `--serial`
   was not given, `--flash` asks for the serial once (blank, or Ctrl+Z / Ctrl+D,
   = none). `--flash-solo` does the same when the board was picked at its
-  prompt. `--serial ""` means no new serial and skips that question. With
+  prompt. `--serial ""` means no new serial and skips that question, and so
+  does `--clear-serial`. With
   `--product` or the board on the command line nothing is asked, and
   `--provision-node` never asks.
 - **Naming scheme.** The standard form is one uppercase letter, one digit, `-`,
@@ -437,6 +455,8 @@ uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar"
 uv run esp-prog2-flasher --provision-node --port COM7 --product "My Node" --boot-cmd-id 0x700 --boot-reply-id 0x711
 # Also write this board's unit serial (without --serial, one already on the node is kept).
 uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar" --serial S3-001-IDU
+# Or remove the unit serial on the node.
+uv run esp-prog2-flasher --provision-node --port COM7 --product "IDU Radar" --clear-serial
 # Read back and decode what the node will use.
 uv run esp-prog2-flasher --read-node-config --port COM7
 ```
@@ -452,9 +472,10 @@ uv run esp-prog2-flasher --read-node-config --port COM7
   `cancfg + 0x100`. esptool erases the whole 4 KB `cancfg` sector it writes
   into, so `--provision-node` first reads the start of `cancfg`: without
   `--serial` a valid record already there is written back byte for byte, and a
-  new serial replaces it. With no record to write or keep, a non-SOLO product
-  still gets the 80-byte block alone. If that read fails twice and no
-  `--serial` was given, nothing is written (see [Unit serial](#unit-serial)).
+  new serial replaces it; `--clear-serial` leaves the record area erased. With
+  no record to write, keep or clear, a non-SOLO product still gets the 80-byte
+  block alone. If that read fails twice and neither `--serial` nor
+  `--clear-serial` was given, nothing is written (see [Unit serial](#unit-serial)).
 - For a non-SOLO product only the block and the unit serial record are written
   back into that erased sector, so a board-profile record the node holds is
   erased and its updater falls back to the default pins with no safe holds.
@@ -601,6 +622,8 @@ uv run esp-prog2-flasher --flash-solo odu --port COM7 --bundle bundle/ --app fir
 uv run esp-prog2-flasher --flash-solo --port COM7 --bundle bundle/
 # Also write this board's unit serial; without --serial, one already on the board is kept.
 uv run esp-prog2-flasher --flash-solo idu --port COM8 --serial S3-001-IDU
+# Or remove the unit serial on the board.
+uv run esp-prog2-flasher --flash-solo idu --port COM8 --clear-serial
 ```
 
 The Interaction board ships on the stock Arduino-ESP32 layout and bootloader
@@ -631,7 +654,7 @@ Flash sequence, each step one esptool run:
    An invalid record, or whatever a blank or stock board holds there, counts
    as no serial. A failed read is tried once more; if it fails again the
    flash stops here, before anything is erased, unless `--serial` gives a new
-   serial to write (see [Unit serial](#unit-serial)).
+   serial to write or `--clear-serial` clears it (see [Unit serial](#unit-serial)).
 2. With `--migrate-stock`, and always for `interaction` (node-16MB): erase
    `0x10000..0x1FFFF`.
 3. One `write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`:
@@ -640,7 +663,8 @@ Flash sequence, each step one esptool run:
    (`0x20000` on node-4MB and node-16MB, `0xFA0000` on idu-16MB), and `cancfg`
    at `0x11000` (board-profile record v2 or v1, picked from the bundle's version
    as above, plus the unit serial record: the one for `--serial`, else the
-   valid one read in step 1, byte for byte).
+   valid one read in step 1, byte for byte; with `--clear-serial` the record
+   area stays `0xFF`).
 4. Read `cancfg` back and fail if any byte differs.
 5. With `--app`: write it at the layout's `ota_0` (`0x80000` on node-4MB and
    node-16MB, `0x20000` on idu-16MB) plus an otadata image selecting `ota_0`.
@@ -657,8 +681,9 @@ before esptool first runs.
 - Preset CAN IDs are fixed: `--boot-cmd-id`/`--boot-reply-id` and `--product`
   are rejected. `--manufacturer` works as for `--flash`.
 - `--serial TEXT` writes the board's [unit serial](#unit-serial), e.g.
-  `S3-001-IDU`; without it a serial already on the board is kept. Updaters up
-  to `c-cpp-esp32-v1.4.0` ignore the record, which is harmless.
+  `S3-001-IDU`; without it a serial already on the board is kept, and
+  `--clear-serial` removes it. Updaters up to `c-cpp-esp32-v1.4.0` ignore the
+  record, which is harmless.
 - `--bundle-tag` needs the [GitHub CLI](https://cli.github.com/) (`gh auth
   login`). A tag that is not published yet fails with a clear "not found"
   error; pass `--bundle` instead.
@@ -694,7 +719,8 @@ before esptool first runs.
    the target. If a device was given, it also writes the encoded config block
    (DFU names + boot CAN ID pair) to the target's data flash (`0x40101C00`)
    before the reset, followed by the unit serial record at `0x40101D00` when a
-   serial is given or the board already has one (it is read first and kept).
+   serial is given or the board already has one (it is read first and kept),
+   or by an erased record area with `--clear-serial`.
 4. **Flash application** — programs an app `.bin` at the application base address
    (`0x4000` by default, overridable with `--app-address`) via pyOCD's `FileProgrammer`, then resets.
    A `.bin` carries no load address, so the base address is supplied explicitly;
