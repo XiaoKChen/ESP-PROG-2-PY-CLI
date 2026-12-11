@@ -1,6 +1,6 @@
 # ESP-Prog-2 Flasher
 
-A `uv`-run Python **TUI/CLI** (v4.1.0) for flashing Normal Corporation's boards. A
+A `uv`-run Python **TUI/CLI** (v4.2.0) for flashing Normal Corporation's boards. A
 keyboard-driven dashboard (or headless flags) covers four jobs:
 
 ![ESP-Prog-2 Flasher dashboard: filter, "/" commands, SOLO flash wizard, run view](docs/images/tui-demo.gif)
@@ -388,8 +388,8 @@ instead (CLI only; see *Clearing it* below).
   (the bundled `c-cpp-ra4m1-v1.3.0` is the first), the Embassy RA4M1
   bootloader from `embassy-ra4m1-v0.1.0-alpha.2`, and the ESP32 updater from
   releases after `c-cpp-esp32-v1.4.0`, which reports it over CAN and as its
-  USB serial number. An older one (the default `c-cpp-esp32-v1.4.0` bundle
-  included) ignores the record and keeps using the block's names and CAN
+  USB serial number (the default `c-cpp-esp32-v1.5.0` bundle is the first). An
+  older one ignores the record and keeps using the block's names and CAN
   IDs, so a serial can be written before the firmware that reports it is
   flashed; the log names who reports it. On the ESP32-S3 that line
   (`The unit serial is reported by ESP32
@@ -550,10 +550,11 @@ board, a partition table per flash layout, `manifest.json`) plus the board's
 `cancfg`. `--port` is required and never auto-detected; see
 [Which port to pass](#which-port-to-pass).
 
-**The default bundle tag is `c-cpp-esp32-v1.4.0`** (since 3.5.0), the first
-Embedded-CAN-Bootloaders release with the Interaction images. To flash an
-older bundle pass `--bundle-tag c-cpp-esp32-v1.3.0` (ODU and IDU only) or
-`--bundle` with an unzipped bundle.
+**The default bundle tag is `c-cpp-esp32-v1.5.0`** (since 4.2.0), the first
+Embedded-CAN-Bootloaders release whose updater reports the unit serial; the
+Interaction images first shipped in `c-cpp-esp32-v1.4.0`. To flash an older
+bundle pass `--bundle-tag c-cpp-esp32-v1.4.0`, `--bundle-tag
+c-cpp-esp32-v1.3.0` (ODU and IDU only) or `--bundle` with an unzipped bundle.
 
 `cancfg` (`0x11000`, 4 KB) holds the 80-byte v2 device config block (name and
 CAN ID pair), then at `+0x50` a **board-profile record**, at `+0x100` the
@@ -586,8 +587,8 @@ write v2 only over a valid v2 record already on the board, and v1 otherwise.
 | `idu` | `SOLO IDU Controller` | `idu-16MB` | 16 MB | 6 / 7 | 250k | `0x05`/`0x06` |
 | `interaction` | `SOLO IDU Interaction` | `node-16MB` | 16 MB | 4 / 5 | 250k | `0x07`/`0x08` |
 
-`node-16MB` first ships in **c-cpp-esp32-v1.4.0** (the default bundle), which
-keeps `node-4MB` and `idu-16MB`. Its first 4 MB match `node-4MB` (NVS
+`node-16MB` first ships in **c-cpp-esp32-v1.4.0**, which keeps `node-4MB`
+and `idu-16MB`; every later bundle carries all three. Its first 4 MB match `node-4MB` (NVS
 `0x9000`, otadata `0xE000`, `cancfg` `0x11000`, updater at `0x20000`, 1.75 MB
 `ota_0`/`ota_1` at `0x80000`/`0x240000`). Above that:
 
@@ -617,7 +618,7 @@ apply them before the app runs. The Interaction board's expander keeps its
 state across an ESP32 reset, so the writes release whatever the app drove.
 
 ```sh
-# Fetch the bundle from the default release (c-cpp-esp32-v1.4.0) with gh, then flash.
+# Fetch the bundle from the default release (c-cpp-esp32-v1.5.0) with gh, then flash.
 uv run esp-prog2-flasher --flash-solo odu --port COM7
 # Use an unzipped bundle on disk, or another release.
 uv run esp-prog2-flasher --flash-solo idu --port COM8 --bundle path/to/esp32s3-can-updater-v1.3.0
@@ -693,7 +694,7 @@ before esptool first runs.
 - `--bundle-tag` needs the [GitHub CLI](https://cli.github.com/) (`gh auth
   login`). A tag that is not published yet fails with a clear "not found"
   error; pass `--bundle` instead.
-- The default release is `c-cpp-esp32-v1.4.0` (`DEFAULT_SOLO_BUNDLE_TAG` in
+- The default release is `c-cpp-esp32-v1.5.0` (`DEFAULT_SOLO_BUNDLE_TAG` in
   `flasher.py`). `--bundle-tag c-cpp-esp32-v1.2.1` still installs the older
   bundle; the tool then writes record v1, so the ODU gets no early holds or
   fan-off writes. A board's app must use `can-update-esp32` v1.3.0 or later
