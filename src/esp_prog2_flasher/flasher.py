@@ -53,21 +53,25 @@ Invariants:  a node's config block is only written to the cancfg partition its p
              record v2 is written only where the updater reads it: by flash_solo when the
              bundle's version is at least PROFILE_V2_MIN_BUNDLE_VERSION, by provision_node
              when the node already holds a valid v2 record; v1 everywhere else.
-             A new unit serial is written only together with the config block: on the RA4M1
-             by flash (both sit in one data-flash erase block), on an ESP32-S3 board by
-             provision_node and flash_solo (both sit in the 4 KB cancfg sector esptool
-             erases). Every config write (flash, write_dfu_config, provision_node,
-             flash_solo) replaces that whole erase block or sector, so it first reads the
-             record already there and, given no new serial, writes a valid one back
-             unchanged (_serial_record_to_write, one rule for both targets): a serial is
-             replaced, never silently erased, and nothing here clears one. A record that
+             A new unit serial is written, and a serial cleared, only together with the
+             config block: on the RA4M1 by flash (both sit in one data-flash erase block),
+             on an ESP32-S3 board by provision_node and flash_solo (both sit in the 4 KB
+             cancfg sector esptool erases). Every config write (flash, write_dfu_config,
+             provision_node, flash_solo) replaces that whole erase block or sector, so it
+             first reads the record already there and, given no new serial, writes a valid
+             one back unchanged (_serial_record_to_write, one rule for both targets): a
+             serial is replaced, never silently erased. It is cleared only when asked
+             (clear_serial on flash, provision_node and flash_solo): the record area is
+             then written erased (ERASED_SERIAL_RECORD) and covered by the read-back, and
+             the read before the write is not needed for it. A record that
              is not valid counts as none. One that cannot be read differs by target, on
              purpose. On the RA4M1 it counts as none: the SWD read runs in the pyOCD
              session that has just programmed the bootloader, and the flash goes on. On an
              ESP32-S3 board the read is retried once; still failing, the write stops
-             before anything is erased, unless a new serial is given, which replaces the
-             record anyway (one warning). provision_node with a profile fails on its first
-             failed read, which also tells it the node's board-profile record version.
+             before anything is erased, unless a new serial is given or the serial is
+             cleared, either of which replaces the record anyway (one warning).
+             provision_node with a profile fails on its first failed read, which also
+             tells it the node's board-profile record version.
              When a step fails between the first erase and the verified read-back of an
              ESP32-S3 write that was keeping the board's serial, the log names that serial
              to write back. No error message carries a unit serial or the bytes of the
@@ -78,14 +82,14 @@ Concurrency: calls block until hardware I/O finishes; progress and log callbacks
              calling thread, so the TUI runs these functions in worker threads.
 Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also when a running
              board never reaches ROM download mode, when several boards reach it at once,
-             when an ESP32-S3 board's unit serial record cannot be read and no new serial
-             replaces it, or when the target's memory map does not
+             when an ESP32-S3 board's unit serial record cannot be read and neither a new
+             serial nor clear_serial replaces it, or when the target's memory map does not
              put the RA4M1 metadata block in one 2 KB flash sector; BundleError for a bad,
              missing or unfetchable SOLO bundle); FileNotFoundError for a missing image;
              AppRangeError for an empty RA4M1 app image or an address or size outside the
              bootloader's app range, raised before any hardware is touched;
-             SerialRefusedError for a serial with no config block to go with, also raised
-             before any hardware is touched;
+             SerialRefusedError for a serial, or a clear, with no config block to go with,
+             also raised before any hardware is touched;
              InvalidNameError/InvalidCanIdError from dfu_config and InvalidProfileError from
              board_profile are raised before any hardware is touched.
              Warnings that do not stop a write are log lines starting "WARNING:".
@@ -127,6 +131,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from .dfu_config import (
     BLOCK_SIZE,
     DEFAULT_MANUFACTURER,
+    ERASED_SERIAL_RECORD,
     LAST_ESP32_RELEASE_WITHOUT_SERIAL,
     LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
     NODE_USB_SERIAL_MAX_LEN,
@@ -276,7 +281,7 @@ class AppRangeError(FlasherError):
 
 
 class SerialRefusedError(FlasherError):
-    """Raised when a unit serial is given but no config block is written to go with it."""
+    """Raised when a unit serial is given or cleared but no config block goes with it."""
 
 
 class BundleError(FlasherError):
@@ -498,6 +503,7 @@ def flash(
     boot_cmd_id: int | None = None,
     boot_reply_id: int | None = None,
     serial: str | None = None,
+    clear_serial: bool = False,
 ) -> None:
     """Program ``hex_path`` to the RA4M1 target and reset it. Raises on failure.
 
@@ -509,8 +515,9 @@ def flash(
     serial record after the block, in the same write and read-back; it is refused
     (``SerialRefusedError``) without the names. With no ``serial`` (``None`` or
     ``""``) a block write keeps the unit serial already on the board: its record is
-    read first and written back unchanged, and a new serial replaces it. Nothing
-    clears a serial.
+    read first and written back unchanged, and a new serial replaces it. With
+    ``clear_serial`` and no ``serial`` the record area is written erased instead and
+    verified with the block; it is refused without the names, like a serial.
     """
     from intelhex import IntelHex
     from pyocd.flash.file_programmer import FileProgrammer
@@ -520,7 +527,9 @@ def flash(
         raise FileNotFoundError(f"Firmware file not found: {hex_path}")
 
     # Fail fast on bad names/IDs/serial before touching hardware.
-    config_image = _config_image_or_none(manufacturer, product, boot_cmd_id, boot_reply_id, serial)
+    config_image = _config_image_or_none(
+        manufacturer, product, boot_cmd_id, boot_reply_id, serial, clear_serial
+    )
 
     def _log(msg: str) -> None:
         if log is not None:
@@ -557,7 +566,7 @@ def flash(
         programmer = FileProgrammer(session, progress=progress)
         programmer.program(str(hex_path))
         if config_image is not None:
-            config_image = _keep_board_serial(session, config_image, serial, _log)
+            config_image = _keep_board_serial(session, config_image, serial, _log, clear_serial)
             _program_config_image(session, config_image, _log)
             if serial:
                 _log(
@@ -806,6 +815,7 @@ def _config_image_or_none(
     boot_cmd_id: int | None = None,
     boot_reply_id: int | None = None,
     serial: str | None = None,
+    clear_serial: bool = False,
 ) -> bytes | None:
     """Build the image written at the config base, or ``None`` when no names are given.
 
@@ -817,17 +827,18 @@ def _config_image_or_none(
             violates the frozen contract.
         InvalidCanIdError: if the boot CAN ID pair is half-specified or out of
             range. Both are surfaced at the entry point, not mid-flash.
-        SerialRefusedError: if a serial is given without the names. The record shares
-            the block's data-flash erase block, so it is only written with the block.
+        SerialRefusedError: if a serial or ``clear_serial`` is given without the names.
+            The record shares the block's data-flash erase block, so it is only written
+            or cleared with the block.
     """
     from .dfu_config import InvalidNameError, build_config_image
 
     if manufacturer is None and product is None:
-        if serial:
+        if serial or clear_serial:
             raise SerialRefusedError(
-                "A unit serial is only written together with the DFU config block, and no "
-                "block is written without a device. Select a device (manufacturer and "
-                "product), or leave the serial out."
+                "A unit serial is only written or cleared together with the DFU config "
+                "block, and no block is written without a device. Select a device "
+                "(manufacturer and product), or leave the serial out."
             )
         return None
     if manufacturer is None or product is None:
@@ -873,18 +884,26 @@ def _read_serial_record(session: Session, log: LogCallback) -> bytes | None:
 
 
 def _serial_record_to_write(
-    board_record: bytes | None, serial: str | None, log: LogCallback | None
+    board_record: bytes | None,
+    serial: str | None,
+    log: LogCallback | None,
+    clear_serial: bool = False,
 ) -> bytes | None:
     """Return the unit serial record a config write carries, or ``None`` for none.
 
-    The one keep-or-replace rule of every config write, RA4M1 and ESP32-S3 alike; only the
-    read that fetches ``board_record`` is per target. The write erases the record's whole
-    erase block or sector, so ``board_record`` is the ``SERIAL_RECORD_SIZE`` bytes read at
-    the record's offset first, or ``None`` when that read failed. Given no new ``serial``
-    (``None`` or ``""``), a valid record is returned exactly as read; a new ``serial``
-    replaces it. Anything else there counts as none: no record, an invalid one, or what a
-    blank or stock board holds at that offset, which is no record without the magic and a
-    matching CRC32.
+    The one keep-replace-or-clear rule of every config write, RA4M1 and ESP32-S3 alike;
+    only the read that fetches ``board_record`` is per target. The write erases the
+    record's whole erase block or sector, so ``board_record`` is the ``SERIAL_RECORD_SIZE``
+    bytes read at the record's offset first, or ``None`` when that read failed. Given no
+    new ``serial`` (``None`` or ``""``), a valid record is returned exactly as read; a new
+    ``serial`` replaces it. Anything else there counts as none: no record, an invalid one,
+    or what a blank or stock board holds at that offset, which is no record without the
+    magic and a matching CRC32.
+
+    With ``clear_serial`` and no new ``serial`` the erased record
+    (``ERASED_SERIAL_RECORD``) is returned whatever ``board_record`` holds, so the record
+    area is written and read back as erased flash; ``board_record`` only names the serial
+    being removed in the log.
 
     A failed read (``None``) counts as none here as well, and the targets differ, on
     purpose, in when they let it get this far. The RA4M1 path always does
@@ -897,6 +916,13 @@ def _serial_record_to_write(
     record holding the text ``none``, or a space at either end, stays recognisable.
     """
     board_serial = parse_serial_record(board_record) if board_record is not None else None
+    if not serial and clear_serial:
+        if log is not None:
+            if board_serial is None:
+                log("Clearing the unit serial record.")
+            else:
+                log(f'Removing the unit serial on the board: "{board_serial}"')
+        return ERASED_SERIAL_RECORD
     if not serial:
         if board_record is None or board_serial is None:
             return None
@@ -909,16 +935,21 @@ def _serial_record_to_write(
 
 
 def _keep_board_serial(
-    session: Session, image: bytes, serial: str | None, log: LogCallback
+    session: Session,
+    image: bytes,
+    serial: str | None,
+    log: LogCallback,
+    clear_serial: bool = False,
 ) -> bytes:
     """Return the config image to write: ``image``'s block, then the record the write carries.
 
     The config image replaces its whole data-flash erase block, the unit serial record
     included. So the record on the board is read first, and ``_serial_record_to_write``
     picks what follows the block: that record exactly as read, the one for a new
-    ``serial``, or nothing. A record that cannot be read counts as none here.
+    ``serial``, the erased one for ``clear_serial``, or nothing. A record that cannot be
+    read counts as none here.
     """
-    record = _serial_record_to_write(_read_serial_record(session, log), serial, log)
+    record = _serial_record_to_write(_read_serial_record(session, log), serial, log, clear_serial)
     block = image[:BLOCK_SIZE]
     return block if record is None else with_serial_record(block, record)
 
@@ -1416,16 +1447,17 @@ def _read_cancfg_head_to_keep_serial(
     serial: str | None,
     log: LogCallback | None,
     runner: EsptoolRunner,
+    clear_serial: bool = False,
 ) -> bytes | None:
     """Read the start of cancfg for a unit serial record to keep, before a write erases it.
 
-    A failed read is retried once. Still failing with no new ``serial``, it raises: the
-    write would erase a serial this run could not see, and nothing has been erased yet, so
-    stopping is safe. With a new ``serial`` the record is replaced anyway, so it warns and
-    returns ``None``.
+    A failed read is retried once. Still failing with no new ``serial`` and no
+    ``clear_serial``, it raises: the write would erase a serial this run could not see, and
+    nothing has been erased yet, so stopping is safe. With either the record is replaced
+    anyway, so it warns and returns ``None``.
 
     Raises:
-        FlashFailedError: both reads failed and no new serial was given.
+        FlashFailedError: both reads failed and neither a new serial nor a clear was given.
     """
     try:
         return _read_cancfg_head(port, baud, offset, log, runner)
@@ -1436,7 +1468,7 @@ def _read_cancfg_head_to_keep_serial(
     try:
         return _read_cancfg_head(port, baud, offset, log, runner)
     except FlashFailedError as exc:
-        if not serial:
+        if not serial and not clear_serial:
             raise FlashFailedError(
                 "The unit serial record on the board could not be read, so a serial already "
                 "on the board would be erased; nothing was erased or written. Rerun, or give "
@@ -1445,8 +1477,13 @@ def _read_cancfg_head_to_keep_serial(
         logger.warning("reading the unit serial record failed twice", exc_info=True)
         if log:
             log(
-                "WARNING: could not read the unit serial record on the board; the new unit "
-                "serial is written regardless and replaces any serial already there"
+                "WARNING: could not read the unit serial record on the board; "
+                + (
+                    "the new unit serial is written regardless and replaces any serial "
+                    "already there"
+                    if serial
+                    else "it is cleared regardless"
+                )
             )
         return None
 
@@ -1513,6 +1550,7 @@ def provision_node(
     log: LogCallback | None = None,
     profile: BoardProfile | None = None,
     serial: str | None = None,
+    clear_serial: bool = False,
     runner: EsptoolRunner = _run_esptool,
     enter_download_mode: DownloadModeEntry = _enter_node_download_mode,
 ) -> None:
@@ -1528,16 +1566,18 @@ def provision_node(
     A ``serial`` (this board's text) adds the unit serial record at
     ``dfu_config.SERIAL_RECORD_OFFSET``. The write erases the whole cancfg sector, so the
     start of cancfg is read first: with no ``serial`` (``None`` or ``""``) a valid record
-    already there is written back byte for byte, and a new serial replaces it. Nothing
-    clears a serial. Without a profile, and with no record to write or keep, the image is
+    already there is written back byte for byte, and a new serial replaces it. With
+    ``clear_serial`` and no ``serial`` the record area is written erased and covered by the
+    read-back. Without a profile, and with no record to write, keep or clear, the image is
     the 80-byte block alone.
 
     That read failing is handled by what it is needed for. With a profile it raises
     ``FlashFailedError`` at once: the read also tells the node's board-profile record
     version, and guessing v1 could drop the board's safe holds. Without a profile it is
     retried once; still failing, it raises ``FlashFailedError`` before anything is erased
-    when no ``serial`` is given (a serial on the board would be lost unseen), and with a
-    ``serial`` it logs a warning and writes, since the record is replaced anyway.
+    when neither ``serial`` nor ``clear_serial`` is given (a serial on the board would be
+    lost unseen), and with either it logs a warning and writes, since the record is
+    replaced anyway.
 
     Without a profile the write also erases a board-profile record the node holds (the
     sector is erased whole and only the block and the unit serial record are written
@@ -1559,8 +1599,8 @@ def provision_node(
         FlasherError: a valid partition table without a cancfg partition.
         FlashFailedError: the board did not reach download mode, esptool failed, the
             start of cancfg could not be read (with a profile; without one only when no
-            ``serial`` replaces the record), or the read-back differs from what was
-            written.
+            ``serial`` or ``clear_serial`` replaces the record), or the read-back differs
+            from what was written.
     """
     from .board_profile import (
         PROFILE_RECORD_OFFSET,
@@ -1583,15 +1623,19 @@ def provision_node(
     if profile is not None:
         # A failed read stays an error here: it also tells the node's record version.
         current = _read_cancfg_head(port, baud, offset, log, runner)
-        serial_record = _serial_record_to_write(_serial_record_in(current), serial, log)
+        serial_record = _serial_record_to_write(
+            _serial_record_in(current), serial, log, clear_serial
+        )
         version = profile_record_version(current[PROFILE_RECORD_OFFSET:]) or PROFILE_VERSION_V1
         if log:
             held = "a v2" if version == PROFILE_VERSION_V2 else "no v2"
             log(f"Writing board-profile record v{version} (the node holds {held} record)")
         image = build_cancfg_image(block, profile.record_for(version), version, serial_record)
     else:
-        head = _read_cancfg_head_to_keep_serial(port, baud, offset, serial, log, runner)
-        serial_record = _serial_record_to_write(_serial_record_in(head), serial, log)
+        head = _read_cancfg_head_to_keep_serial(
+            port, baud, offset, serial, log, runner, clear_serial
+        )
+        serial_record = _serial_record_to_write(_serial_record_in(head), serial, log, clear_serial)
         image = block if serial_record is None else with_serial_record(block, serial_record)
         profile_on_board = b"" if head is None else head[PROFILE_RECORD_OFFSET:]
         if log and parse_profile_record(profile_on_board) is not None:
@@ -1958,6 +2002,7 @@ def flash_solo(
     progress: ProgressCallback | None = None,
     log: LogCallback | None = None,
     serial: str | None = None,
+    clear_serial: bool = False,
     runner: EsptoolRunner = _run_esptool,
     enter_download_mode: DownloadModeEntry = _enter_node_download_mode,
 ) -> None:
@@ -1968,9 +2013,9 @@ def flash_solo(
     1. Read the start of cancfg at 0x11000 for a unit serial record already on the
        board. An invalid record, or whatever a blank or stock board holds there, counts
        as no serial. A failed read is retried once; still failing, the flash stops here,
-       before anything is erased, when no ``serial`` is given (a serial on the board
-       would be lost unseen), and with a ``serial`` it logs a warning and goes on, since
-       the record is replaced anyway.
+       before anything is erased, when neither ``serial`` nor ``clear_serial`` is given
+       (a serial on the board would be lost unseen), and with either it logs a warning
+       and goes on, since the record is replaced anyway.
     2. With ``migrate_stock``, or always for a layout in STOCK_MIGRATION_LAYOUTS
        (node-16MB), erase 0x10000..0x1FFFF (a stock Arduino app's leftovers).
     3. One ``write-flash --flash-mode dio --flash-freq 80m --flash-size <layout>`` of the
@@ -1980,8 +2025,8 @@ def flash_solo(
        (bundle_profile_version), else the preset's v1 record, with a warning when that
        drops the preset's v2-only safe holds or I2C safe writes. The image also holds
        the unit serial record: the one for ``serial`` (this board's text), or with no
-       ``serial`` (``None`` or ``""``) the valid one read in step 1, byte for byte.
-       Nothing clears a serial.
+       ``serial`` (``None`` or ``""``) the valid one read in step 1, byte for byte. With
+       ``clear_serial`` and no ``serial`` the record area stays erased (0xFF).
     4. Read cancfg back and compare it byte-for-byte.
     5. With ``app``, write it at ``ota_0`` plus an otadata image selecting ota_0;
        without it the board boots the CAN updater.
@@ -1999,8 +2044,8 @@ def flash_solo(
             than the layout's ota_0 slot.
         InvalidNameError: ``manufacturer`` or ``serial`` violates its contract.
         FlashFailedError: the board did not reach download mode, esptool failed, the
-            start of cancfg could not be read and no ``serial`` replaces the record, or
-            the cancfg read-back differs.
+            start of cancfg could not be read and no ``serial`` or ``clear_serial``
+            replaces the record, or the cancfg read-back differs.
     """
     from .board_profile import build_cancfg_image
 
@@ -2039,8 +2084,12 @@ def flash_solo(
             f"safe writes; use bundle {minimum} or later for them"
         )
     # Before the first erase or write: both wipe a unit serial record already on the board.
-    board_cancfg = _read_cancfg_head_to_keep_serial(port, baud, layout.cancfg, serial, log, runner)
-    serial_record = _serial_record_to_write(_serial_record_in(board_cancfg), serial, log)
+    board_cancfg = _read_cancfg_head_to_keep_serial(
+        port, baud, layout.cancfg, serial, log, runner, clear_serial
+    )
+    serial_record = _serial_record_to_write(
+        _serial_record_in(board_cancfg), serial, log, clear_serial
+    )
     if serial_record is not None:
         cancfg = build_cancfg_image(block, record, record_version, serial_record)
     with tempfile.TemporaryDirectory() as tmp:

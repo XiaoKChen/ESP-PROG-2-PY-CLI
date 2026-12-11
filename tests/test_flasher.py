@@ -44,7 +44,10 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               new serial, writing a valid one back byte for byte (write_dfu_config too), a
               new serial replacing it, an invalid or unreadable one counting as none; a
               read-back difference in the block or the record failing with a message that
-              holds neither the serial nor its hex;
+              holds neither the serial nor its hex; clear_serial writing the block and an
+              erased (0xFF) record area, read back, whether the board held a valid record
+              (named in quotes as removed), none, an invalid one or an unreadable one, and
+              refused like a serial without a config block;
               the unit serial record on an ESP32-S3 board through provision_node (with and
               without a profile) and flash_solo: a new serial adding its record with every
               other byte as the path wrote it before, no serial on a blank board writing
@@ -61,8 +64,12 @@ Covers:       flash_solo (every preset, the Interaction on a node-16MB bundle an
               before the board is moved to download mode; who reports the serial and the
               one warning for a serial longer than the updater's USB string, both logged
               before that move; a read-back difference failing with a message that holds
-              neither the serial nor its hex; read_node_config decoding the unit serial
-              (present, absent, corrupt) in its one read;
+              neither the serial nor its hex; clear_serial on each ESP32-S3 write leaving
+              the record area erased with block and profile unchanged and covered by the
+              read-back (valid, absent, invalid or stock bytes on the board), going on with a
+              warning when the record cannot be read (provision_node with a profile still
+              failing), and a failed clearing write naming no serial; read_node_config
+              decoding the unit serial (present, absent, corrupt) in its one read;
               and the bundled RA4M1 bootloader hex (found, and pinned to its release
               by segments and a content digest, below the app base).
 Not covered:  real esptool runs against a board, a real 1200-baud touch or port listing, the
@@ -1522,6 +1529,17 @@ def test_flash_refuses_a_serial_without_a_config_block_before_choosing_a_probe(
     assert logged == []
 
 
+def test_flash_refuses_to_clear_a_serial_without_a_config_block_before_choosing_a_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flasher, "_choose_raw", _fail_if_probed)
+    logged: list[str] = []
+
+    with pytest.raises(SerialRefusedError, match="no block is written without a device"):
+        flasher.flash(_boot_hex(tmp_path), clear_serial=True, log=logged.append)
+    assert logged == []
+
+
 def test_flash_rejects_an_invalid_serial_before_choosing_a_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1617,7 +1635,7 @@ def _fake_pyocd(
     return accesses
 
 
-def _flash_acme(hex_path: Path, serial: str | None) -> list[str]:
+def _flash_acme(hex_path: Path, serial: str | None, clear_serial: bool = False) -> list[str]:
     """Run flasher.flash for "Acme"/"Widget-1" (see ``_ACME_BLOCK``); return the log lines."""
     logged: list[str] = []
     flasher.flash(
@@ -1627,6 +1645,7 @@ def _flash_acme(hex_path: Path, serial: str | None) -> list[str]:
         boot_cmd_id=0x700,
         boot_reply_id=0x701,
         serial=serial,
+        clear_serial=clear_serial,
         log=logged.append,
     )
     return logged
@@ -1791,6 +1810,53 @@ def test_flash_fails_on_a_readback_difference_without_showing_the_serial(
         assert _SERIAL.encode().hex() not in text.lower()
 
 
+_ERASED_RECORD = b"\xff" * SERIAL_RECORD_SIZE
+_CLEARING = "Clearing the unit serial record."
+
+
+@pytest.mark.parametrize(
+    ("on_board", "cleared"),
+    [
+        (
+            build_serial_record(_BOARD_SERIAL),
+            f'Removing the unit serial on the board: "{_BOARD_SERIAL}"',
+        ),
+        (_serial_record(b"none"), 'Removing the unit serial on the board: "none"'),
+        (b"", _CLEARING),
+        (build_serial_record(_BOARD_SERIAL)[:-1] + b"\x00", _CLEARING),
+    ],
+    ids=["standard", "the-text-none", "no-record", "bad-crc"],
+)
+def test_flash_clearing_the_serial_writes_the_block_and_an_erased_record_area(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_board: bytes, cleared: str
+) -> None:
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board)
+
+    logged = _flash_acme(_boot_hex(tmp_path), None, clear_serial=True)
+
+    # The block as without the clear, then 0xFF through the record, all of it read back.
+    assert accesses == _config_accesses(_ACME_BLOCK + _GAP + _ERASED_RECORD)
+    wrote = f"Writing DFU config block and unit serial record (300 bytes) @ 0x{CONFIG_ADDRESS:08X}"
+    assert logged.index(cleared) < logged.index(wrote)
+    assert "DFU config and unit serial record verified." in logged
+    assert not [line for line in logged if "Keeping" in line or "reported only by" in line]
+
+
+def test_flash_clears_the_serial_when_the_record_on_the_board_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    on_board = build_serial_record(_BOARD_SERIAL)
+    accesses = _fake_pyocd(monkeypatch, on_board=on_board, fail_first_read=True)
+
+    logged = _flash_acme(_boot_hex(tmp_path), None, clear_serial=True)
+
+    assert accesses == _config_accesses(_ACME_BLOCK + _GAP + _ERASED_RECORD)
+    unread = "Could not read the unit serial record on the board: treating it as having none."
+    assert logged.index(unread) < logged.index(_CLEARING)
+    assert logged[-1] == "Done."
+    assert not [line for line in logged if _BOARD_SERIAL in line]
+
+
 def test_write_dfu_config_keeps_the_serial_already_on_the_board(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1817,6 +1883,7 @@ class SerialWrite(Protocol):
         serial: str | None,
         logged: list[str],
         entry: DownloadModeEntry = ...,
+        clear_serial: bool = ...,
     ) -> None: ...
 
 
@@ -1826,6 +1893,7 @@ def _provision_custom_node(
     serial: str | None,
     logged: list[str],
     entry: DownloadModeEntry = _port_as_is,
+    clear_serial: bool = False,
 ) -> None:
     provision_node(
         _PORT,
@@ -1834,6 +1902,7 @@ def _provision_custom_node(
         0x700,
         0x701,
         serial=serial,
+        clear_serial=clear_serial,
         enter_download_mode=entry,
         runner=fake,
         log=logged.append,
@@ -1846,6 +1915,7 @@ def _provision_idu(
     serial: str | None,
     logged: list[str],
     entry: DownloadModeEntry = _port_as_is,
+    clear_serial: bool = False,
 ) -> None:
     provision_node(
         _PORT,
@@ -1855,6 +1925,7 @@ def _provision_idu(
         0x06,
         profile=_IDU,
         serial=serial,
+        clear_serial=clear_serial,
         enter_download_mode=entry,
         runner=fake,
         log=logged.append,
@@ -1867,12 +1938,14 @@ def _flash_solo_idu(
     serial: str | None,
     logged: list[str],
     entry: DownloadModeEntry = _port_as_is,
+    clear_serial: bool = False,
 ) -> None:
     flash_solo(
         _IDU,
         _PORT,
         _make_bundle(tmp / "bundle"),
         serial=serial,
+        clear_serial=clear_serial,
         enter_download_mode=entry,
         runner=fake,
         log=logged.append,
@@ -2034,6 +2107,37 @@ def test_node_write_with_a_serial_replaces_the_one_already_on_the_board(
     assert len([line for line in logged if "on the board" in line]) == int(replaced)
 
 
+@_SERIAL_WRITES
+@pytest.mark.parametrize(
+    ("on_board", "cleared"),
+    [
+        (
+            build_serial_record(_BOARD_SERIAL),
+            f'Removing the unit serial on the board: "{_BOARD_SERIAL}"',
+        ),
+        (_serial_record(b" rig 7 "), 'Removing the unit serial on the board: " rig 7 "'),
+        (b"", _CLEARING),
+        (build_serial_record(_BOARD_SERIAL)[:-1] + b"\x00", _CLEARING),
+        (bytes(range(256)), _CLEARING),
+    ],
+    ids=["standard", "outer-spaces", "no-record", "bad-crc", "stock-leftovers"],
+)
+def test_node_write_clearing_the_serial_leaves_the_record_area_erased(
+    tmp_path: Path, write: SerialWrite, without_record: bytes, on_board: bytes, cleared: str
+) -> None:
+    fake = _board_holding(on_board)
+    logged: list[str] = []
+
+    write(fake, tmp_path, None, logged, clear_serial=True)
+
+    # Block and profile as the path always wrote them, 0xFF through the record.
+    assert fake.flash[0x11000] == _with_record(without_record, _ERASED_RECORD)
+    assert _serial_lines(logged) == [cleared]
+    read_back = [call for call in fake.calls if call[6] == "read-flash"][-1]
+    assert int(read_back[8]) >= _HEAD_SIZE
+    assert fake.calls[-1] == _RESET_COMMAND
+
+
 # The two writes whose read of cancfg only looks for a unit serial to keep.
 _SERIAL_ONLY_READS = pytest.mark.parametrize(
     ("write", "without_record"),
@@ -2131,14 +2235,49 @@ def test_node_write_with_a_serial_goes_on_with_a_warning_when_the_record_cannot_
     assert not [line for line in logged if _BOARD_SERIAL in line]
 
 
+@_SERIAL_ONLY_READS
+def test_node_write_clearing_the_serial_goes_on_with_a_warning_when_the_record_cannot_be_read(
+    tmp_path: Path, write: SerialWrite, without_record: bytes
+) -> None:
+    # The record is cleared whatever it was, so the failed read costs nothing.
+    fake = _board_holding(build_serial_record(_BOARD_SERIAL), _head_read_failing(times=2))
+    logged: list[str] = []
+
+    write(fake, tmp_path, None, logged, clear_serial=True)
+
+    assert fake.flash[0x11000] == _with_record(without_record, _ERASED_RECORD)
+    warning = (
+        "WARNING: could not read the unit serial record on the board; it is cleared regardless"
+    )
+    assert _serial_lines(logged) == [_REREAD, warning, _CLEARING]
+    assert fake.calls[-1] == _RESET_COMMAND
+    assert not [line for line in logged if _BOARD_SERIAL in line]
+
+
+@_SERIAL_WRITES
+def test_node_write_clearing_the_serial_and_failing_says_nothing_about_a_lost_one(
+    tmp_path: Path, write: SerialWrite, without_record: bytes
+) -> None:
+    fake = _board_holding(build_serial_record(_BOARD_SERIAL), FakeEsptool(failing="write-flash"))
+    logged: list[str] = []
+
+    with pytest.raises(FlashFailedError, match="exited with code 1") as raised:
+        write(fake, tmp_path, None, logged, clear_serial=True)
+
+    assert not [line for line in logged if "may be gone" in line]
+    for text in (str(raised.value), repr(raised.value)):
+        assert _BOARD_SERIAL not in text
+
+
 def test_provision_node_with_a_profile_still_fails_when_cancfg_cannot_be_read() -> None:
     # That read also tells the node's record version, so guessing v1 could drop its safe holds.
-    # It fails on the first failed read, with or without a new serial, as it always did.
-    for serial in (None, _NODE_SERIAL):
+    # It fails on the first failed read, with or without a new serial or a clear, as it always
+    # did.
+    for serial, clear_serial in ((None, False), (_NODE_SERIAL, False), (None, True)):
         fake = _board_holding(build_serial_record(_BOARD_SERIAL), _head_read_failing(times=1))
 
         with pytest.raises(FlashFailedError, match="^esptool exited with code 1"):
-            _provision_idu(fake, Path(), serial, [])
+            _provision_idu(fake, Path(), serial, [], clear_serial=clear_serial)
 
         assert [call[6] for call in fake.calls] == ["read-flash", "read-flash"]
 

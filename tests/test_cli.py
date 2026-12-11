@@ -24,7 +24,11 @@ Covers:       --version printing the package version and exiting 0; --provision-
               when the board was picked at its prompt); --read-node-config printing the unit
               serial in double quotes (also one reading "none" or with outer spaces) or a
               bare none; main() running the config writer that the --serial refusal names
-              when several are given.
+              when several are given; --clear-serial reaching flasher.flash (with a device),
+              flasher.provision_node and flasher.flash_solo with no serial and no prompt,
+              conflicting with --serial (even an empty one) as an argument error, and refused
+              like --serial (exit 2, nothing flashed) without a device, without a config
+              writer, with a flag that runs instead of one and with --read-node-config.
 Not covered:  argument parsing as a whole; esptool runs (tests/test_flasher.py).
 See also:     src/esp_prog2_flasher/cli.py, src/esp_prog2_flasher/board_profile.py
 """
@@ -64,6 +68,7 @@ def _provision(monkeypatch: pytest.MonkeyPatch, product: str) -> dict[str, Any]:
         boot_cmd_id=None,
         boot_reply_id=None,
         serial=None,
+        clear_serial=False,
     )
     cli._provision_node(args)
     assert len(calls) == 1
@@ -692,3 +697,136 @@ def test_flash_solo_rejects_an_unknown_board(capsys: pytest.CaptureFixture[str])
     err = capsys.readouterr().err
     assert "invalid choice" in err
     assert all(board in err for board in cli.SOLO_BOARDS)
+
+
+def test_flash_passes_clear_serial_with_a_device_and_no_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller", "--clear-serial"])
+    assert [(call["serial"], call["clear_serial"]) for call in calls] == [(None, True)]
+    assert capsys.readouterr().err == ""
+
+
+def test_without_clear_serial_flash_passes_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _run_flash(monkeypatch, tmp_path, ["--product", "IDU Controller"])
+    assert [call["clear_serial"] for call in calls] == [False]
+
+
+def test_clear_serial_skips_the_serial_prompt_after_a_picked_device(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Manufacturer, device 1, and nothing more: the clear needs no serial.
+    calls = _run_flash(monkeypatch, tmp_path, ["--clear-serial"], answers=["", "1"])
+    assert [(c["product"], c["serial"], c["clear_serial"]) for c in calls] == [
+        (DEVICE_NAMES[0], None, True)
+    ]
+
+
+def test_clear_serial_without_a_device_exits_2_and_flashes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, ["--clear-serial"])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == (
+        "--clear-serial requires a device (--product): the serial is only cleared together "
+        "with the config block, and no block is written without a device.\n"
+    )
+
+
+@pytest.mark.parametrize("serial", [SERIAL, ""], ids=["serial", "empty-serial"])
+def test_clear_serial_with_serial_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    serial: str,
+) -> None:
+    argv = ["--product", "IDU Controller", "--serial", serial, "--clear-serial"]
+    with pytest.raises(SystemExit) as exc:
+        _run_flash(monkeypatch, tmp_path, argv)
+    assert exc.value.code == 2
+    assert "argument --clear-serial: not allowed with argument --serial" in capsys.readouterr().err
+
+
+@_ESP32_WRITERS
+def test_an_esp32_write_passes_clear_serial_and_asks_nothing(
+    monkeypatch: pytest.MonkeyPatch, name: str, mode: list[str]
+) -> None:
+    calls = _run_node_flag(monkeypatch, name, [*mode, "--clear-serial"], answers=[])
+    assert [(call["serial"], call["clear_serial"]) for call in calls] == [(None, True)]
+
+
+def test_flash_solo_clear_serial_skips_the_serial_prompt_after_a_picked_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mode = ["--flash-solo", "--bundle", "bundle", "--clear-serial"]
+    calls = _run_node_flag(monkeypatch, "flash_solo", mode, answers=["2"])
+    assert [(call["serial"], call["clear_serial"]) for call in calls] == [(None, True)]
+
+
+def _clear_runs_instead(flag: str, writer: str = "--flash") -> str:
+    return (
+        f"--clear-serial would clear nothing: {flag} runs instead of {writer} when both are "
+        f"given. Run {writer} and --clear-serial without {flag}.\n"
+    )
+
+
+_CLEAR_NO_WRITER = "--clear-serial only applies with --flash, --provision-node or --flash-solo.\n"
+_CLEAR_WITH_READ = (
+    "--clear-serial is not allowed with --read-node-config: it prints the unit serial on the "
+    "board and writes nothing.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ([], _CLEAR_NO_WRITER),
+        (["--detect"], _CLEAR_NO_WRITER),
+        (["--flash-app", "app.bin"], _CLEAR_NO_WRITER),
+        (["--flash", "--list"], _clear_runs_instead("--list")),
+        (["--flash", "--flash-probe", "--detect"], _clear_runs_instead("--detect")),
+        (["--provision-node", "--list"], _clear_runs_instead("--list", "--provision-node")),
+        (["--flash-solo", "odu", "--detect"], _clear_runs_instead("--detect", "--flash-solo")),
+        (["--read-node-config"], _CLEAR_WITH_READ),
+        (["--read-node-config", "--provision-node"], _CLEAR_WITH_READ),
+    ],
+    ids=[
+        "no-mode",
+        "detect",
+        "flash-app",
+        "flash-and-list",
+        "flash-and-two-others",
+        "provision-node-and-list",
+        "flash-solo-and-detect",
+        "read-node-config",
+        "read-and-provision-node",
+    ],
+)
+def test_clear_serial_that_no_flash_would_apply_exits_2_before_touching_hardware(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: list[str],
+    error: str,
+) -> None:
+    for name in (
+        "flash",
+        "list_probes",
+        "detect",
+        "flash_app",
+        "flash_probe",
+        "find_probe_serial",
+        "provision_node",
+        "read_node_config",
+        "flash_solo",
+        "fetch_solo_bundle",
+    ):
+        monkeypatch.setattr(flasher, name, _fail_if_called)
+    argv = [*mode, "--port", "COM9", "--product", "IDU Controller", "--clear-serial"]
+    monkeypatch.setattr(sys, "argv", ["esp-prog2-flasher", *argv])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == error
