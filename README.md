@@ -352,7 +352,8 @@ instead (CLI only; see *Clearing it* below).
   written exactly as without it, and the record area is left erased (`0xFF`)
   and checked by the same read-back: `--flash` and a non-SOLO
   `--provision-node` write the block, then `0xFF` through the record (300
-  bytes). It does not need the old record: a valid one is named first
+  bytes; the log says `Writing DFU config block and erased unit serial record
+  (300 bytes)`). It does not need the old record: a valid one is named first
   (`Removing the unit serial on the board: "B2-123-ODU"`), and with none, an
   invalid one or one that cannot be read the log says `Clearing the unit
   serial record.` It cannot be combined with `--serial` (exit `2`), and the
@@ -361,11 +362,12 @@ instead (CLI only; see *Clearing it* below).
   - *RA4M1:* the flash goes on and logs `Could not read the unit serial record
     on the board: treating it as having none.` The read is an SWD read in the
     session that has just programmed the bootloader, so it does not abort it.
-  - *ESP32-S3:* the read is tried once more. If it fails again and no
-    `--serial` was given, the run stops **before anything is erased or
-    written** (exit `1`): `The unit serial record on the board could not be
-    read, so a serial already on the board would be erased; nothing was erased
-    or written. Rerun, or give a unit serial (--serial) to write one
+  - *ESP32-S3:* the read is tried once more. If it fails again and neither
+    `--serial` nor `--clear-serial` was given, the run stops **before anything
+    is erased or written** (exit `1`): `The unit serial record on the board
+    could not be read, so a serial already on the board would be erased;
+    nothing was erased or written. Rerun, give a unit serial (--serial) to
+    write one regardless, or clear the serial (--clear-serial) to go on
     regardless.` The board stays in download mode, as after any other early
     failure. With `--serial` the record is replaced anyway, so the write goes
     on after one line: `WARNING: could not read the unit serial record on the
@@ -481,7 +483,11 @@ uv run esp-prog2-flasher --read-node-config --port COM7
   erased and its updater falls back to the default pins with no safe holds.
   When the read finds a valid one, the log says so before the write:
   `WARNING: this write erases the board-profile record on the board (its TWAI
-  pins and safe pin holds); the updater will use its defaults`.
+  pins and safe pin holds); the updater will use its defaults`. When the read
+  failed and the write goes on for `--serial` or `--clear-serial`, it warns
+  instead: `WARNING: the board-profile record on the board could not be read
+  either; this write erases any one there (its TWAI pins and safe pin holds),
+  and the updater will then use its defaults`.
 - The `cancfg` offset comes from the node's partition table at `0x8000`.
   With no valid table there (e.g. blank flash) it falls back to `0x11000`. A
   valid table without a `cancfg` partition is an error, because the node

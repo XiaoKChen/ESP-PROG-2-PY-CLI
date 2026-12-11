@@ -1526,6 +1526,7 @@ def test_flash_refuses_a_serial_without_a_config_block_before_choosing_a_probe(
         flasher.flash(_boot_hex(tmp_path), serial=_SERIAL, log=logged.append)
     assert isinstance(refusal.value, FlasherError)
     assert _SERIAL not in str(refusal.value)  # the message ends up in the TUI's saved Recent runs
+    assert str(refusal.value).endswith("or leave the serial out.")
     assert logged == []
 
 
@@ -1535,8 +1536,28 @@ def test_flash_refuses_to_clear_a_serial_without_a_config_block_before_choosing_
     monkeypatch.setattr(flasher, "_choose_raw", _fail_if_probed)
     logged: list[str] = []
 
-    with pytest.raises(SerialRefusedError, match="no block is written without a device"):
+    with pytest.raises(SerialRefusedError, match="no block is written without a device") as refusal:
         flasher.flash(_boot_hex(tmp_path), clear_serial=True, log=logged.append)
+    assert str(refusal.value).endswith("or do not clear the serial.")
+    assert logged == []
+
+
+def test_flash_refuses_a_serial_together_with_clearing_it_before_choosing_a_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flasher, "_choose_raw", _fail_if_probed)
+    logged: list[str] = []
+
+    with pytest.raises(SerialRefusedError, match="give one or the other") as refusal:
+        flasher.flash(
+            _boot_hex(tmp_path),
+            manufacturer=DEFAULT_MANUFACTURER,
+            product="IDU Controller",
+            serial=_SERIAL,
+            clear_serial=True,
+            log=logged.append,
+        )
+    assert _SERIAL not in str(refusal.value)
     assert logged == []
 
 
@@ -1836,9 +1857,13 @@ def test_flash_clearing_the_serial_writes_the_block_and_an_erased_record_area(
 
     # The block as without the clear, then 0xFF through the record, all of it read back.
     assert accesses == _config_accesses(_ACME_BLOCK + _GAP + _ERASED_RECORD)
-    wrote = f"Writing DFU config block and unit serial record (300 bytes) @ 0x{CONFIG_ADDRESS:08X}"
+    wrote = (
+        "Writing DFU config block and erased unit serial record (300 bytes) "
+        f"@ 0x{CONFIG_ADDRESS:08X}"
+    )
     assert logged.index(cleared) < logged.index(wrote)
-    assert "DFU config and unit serial record verified." in logged
+    assert "DFU config verified, unit serial record erased." in logged
+    assert "DFU config and unit serial record verified." not in logged
     assert not [line for line in logged if "Keeping" in line or "reported only by" in line]
 
 
@@ -2183,8 +2208,9 @@ def test_node_write_without_a_serial_stops_before_any_erase_when_the_record_cann
     message = str(failure.value)
     assert message.startswith(
         "The unit serial record on the board could not be read, so a serial already on the "
-        "board would be erased; nothing was erased or written. Rerun, or give a unit serial "
-        "(--serial) to write one regardless. The read failed: esptool exited with code 1."
+        "board would be erased; nothing was erased or written. Rerun, give a unit serial "
+        "(--serial) to write one regardless, or clear the serial (--clear-serial) to go on "
+        "regardless. The read failed: esptool exited with code 1."
     )
     assert "Hold BOOT" in message  # the esptool failure's own guidance is kept
     assert fake.flash == flash_before
@@ -2267,6 +2293,55 @@ def test_node_write_clearing_the_serial_and_failing_says_nothing_about_a_lost_on
     assert not [line for line in logged if "may be gone" in line]
     for text in (str(raised.value), repr(raised.value)):
         assert _BOARD_SERIAL not in text
+
+
+@_SERIAL_WRITES
+def test_node_write_refuses_a_serial_together_with_clearing_it_before_the_board_is_touched(
+    tmp_path: Path, write: SerialWrite, without_record: bytes
+) -> None:
+    fake = FakeEsptool()
+
+    def entry(_port: str, _log: LogCallback | None) -> str:
+        raise AssertionError("the board was moved to download mode")
+
+    with pytest.raises(SerialRefusedError, match="give one or the other") as refusal:
+        write(fake, tmp_path, _NODE_SERIAL, [], entry, clear_serial=True)
+
+    assert _NODE_SERIAL not in str(refusal.value)
+    assert fake.calls == []
+
+
+_PROFILE_UNREAD = (
+    "WARNING: the board-profile record on the board could not be read either; this write "
+    "erases any one there (its TWAI pins and safe pin holds), and the updater will then use "
+    "its defaults"
+)
+
+
+@pytest.mark.parametrize(
+    ("serial", "clear_serial"), [(_NODE_SERIAL, False), (None, True)], ids=["serial", "clear"]
+)
+def test_provision_node_without_a_profile_warns_it_may_erase_a_profile_record_it_could_not_read(
+    serial: str | None, clear_serial: bool
+) -> None:
+    fake = FakeEsptool(failing_read_size=_HEAD_SIZE, failing_reads=2)
+    fake.flash[0x11000] = _golden_cancfg("SOLO ODU Controller", 2)
+    logged: list[str] = []
+
+    _provision_custom_node(fake, Path(), serial, logged, clear_serial=clear_serial)
+
+    wrote = next(line for line in logged if line.startswith("Writing DFU config block"))
+    assert logged.index(_PROFILE_UNREAD) < logged.index(wrote)
+    assert _ERASES_PROFILE not in logged
+
+
+def test_provision_node_names_the_erased_record_it_writes_when_clearing() -> None:
+    fake = _board_holding(build_serial_record(_BOARD_SERIAL))
+    logged: list[str] = []
+
+    _provision_custom_node(fake, Path(), None, logged, clear_serial=True)
+
+    assert "Writing DFU config block and erased unit serial record (300 bytes) @ 0x11000" in logged
 
 
 def test_provision_node_with_a_profile_still_fails_when_cancfg_cannot_be_read() -> None:

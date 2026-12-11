@@ -89,7 +89,8 @@ Errors:      FlasherError hierarchy (ProbeNotFoundError; FlashFailedError, also 
              AppRangeError for an empty RA4M1 app image or an address or size outside the
              bootloader's app range, raised before any hardware is touched;
              SerialRefusedError for a serial, or a clear, with no config block to go with,
-             also raised before any hardware is touched;
+             and for a new serial given together with a clear, also raised before any
+             hardware is touched;
              InvalidNameError/InvalidCanIdError from dfu_config and InvalidProfileError from
              board_profile are raised before any hardware is touched.
              Warnings that do not stop a write are log lines starting "WARNING:".
@@ -517,7 +518,8 @@ def flash(
     ``""``) a block write keeps the unit serial already on the board: its record is
     read first and written back unchanged, and a new serial replaces it. With
     ``clear_serial`` and no ``serial`` the record area is written erased instead and
-    verified with the block; it is refused without the names, like a serial.
+    verified with the block; it is refused without the names, like a serial, and so is a
+    ``serial`` given with it (``SerialRefusedError``, before any hardware is touched).
     """
     from intelhex import IntelHex
     from pyocd.flash.file_programmer import FileProgrammer
@@ -809,6 +811,18 @@ def flash_psoc6(
             logger.debug("session close failed for %s", probe.unique_id, exc_info=True)
 
 
+def _refuse_serial_with_clear(serial: str | None, clear_serial: bool) -> None:
+    """Raise SerialRefusedError when a new ``serial`` and ``clear_serial`` are both given.
+
+    The two ask for opposite records, so neither is picked silently; the message never
+    carries the serial (it reaches the TUI's saved Recent runs).
+    """
+    if serial and clear_serial:
+        raise SerialRefusedError(
+            "A new unit serial and clearing the serial were both asked for; give one or the other."
+        )
+
+
 def _config_image_or_none(
     manufacturer: str | None,
     product: str | None,
@@ -827,18 +841,24 @@ def _config_image_or_none(
             violates the frozen contract.
         InvalidCanIdError: if the boot CAN ID pair is half-specified or out of
             range. Both are surfaced at the entry point, not mid-flash.
-        SerialRefusedError: if a serial or ``clear_serial`` is given without the names.
-            The record shares the block's data-flash erase block, so it is only written
-            or cleared with the block.
+        SerialRefusedError: if a serial or ``clear_serial`` is given without the names, or
+            both are given. The record shares the block's data-flash erase block, so it is
+            only written or cleared with the block.
     """
     from .dfu_config import InvalidNameError, build_config_image
 
+    _refuse_serial_with_clear(serial, clear_serial)
     if manufacturer is None and product is None:
         if serial or clear_serial:
+            action, opt_out = (
+                ("cleared", "do not clear the serial")
+                if clear_serial
+                else ("written", "leave the serial out")
+            )
             raise SerialRefusedError(
-                "A unit serial is only written or cleared together with the DFU config "
-                "block, and no block is written without a device. Select a device "
-                "(manufacturer and product), or leave the serial out."
+                f"A unit serial is only {action} together with the DFU config block, and no "
+                "block is written without a device. Select a device (manufacturer and "
+                f"product), or {opt_out}."
             )
         return None
     if manufacturer is None or product is None:
@@ -963,9 +983,8 @@ def _program_config_image(session: Session, image: bytes, log: LogCallback) -> N
 
     from .dfu_config import CONFIG_ADDRESS, SERIAL_RECORD_OFFSET
 
-    holds_record = len(image) > SERIAL_RECORD_OFFSET
-    content = "DFU config block and unit serial record" if holds_record else "DFU config block"
-    log(f"Writing {content} ({len(image)} bytes) @ 0x{CONFIG_ADDRESS:08X}")
+    record = image[SERIAL_RECORD_OFFSET:] or None
+    log(f"Writing {_config_content(record)} ({len(image)} bytes) @ 0x{CONFIG_ADDRESS:08X}")
     loader = FlashLoader(session, no_reset=True)
     loader.add_data(CONFIG_ADDRESS, image)
     loader.commit()
@@ -978,7 +997,21 @@ def _program_config_image(session: Session, image: bytes, log: LogCallback) -> N
             f"DFU config read-back mismatch at 0x{CONFIG_ADDRESS:08X}: first difference at "
             f"+0x{_first_difference(image, readback):X} ({len(image)} bytes written)"
         )
-    log("DFU config and unit serial record verified." if holds_record else "DFU config verified.")
+    if record is None:
+        log("DFU config verified.")
+    elif record == ERASED_SERIAL_RECORD:
+        log("DFU config verified, unit serial record erased.")
+    else:
+        log("DFU config and unit serial record verified.")
+
+
+def _config_content(serial_record: bytes | None) -> str:
+    """Name what a config write carries: the block, then the record it writes, if any."""
+    if serial_record is None:
+        return "DFU config block"
+    if serial_record == ERASED_SERIAL_RECORD:
+        return "DFU config block and erased unit serial record"
+    return "DFU config block and unit serial record"
 
 
 def write_dfu_config(
@@ -1471,8 +1504,9 @@ def _read_cancfg_head_to_keep_serial(
         if not serial and not clear_serial:
             raise FlashFailedError(
                 "The unit serial record on the board could not be read, so a serial already "
-                "on the board would be erased; nothing was erased or written. Rerun, or give "
-                f"a unit serial (--serial) to write one regardless. The read failed: {exc}"
+                "on the board would be erased; nothing was erased or written. Rerun, give a "
+                "unit serial (--serial) to write one regardless, or clear the serial "
+                f"(--clear-serial) to go on regardless. The read failed: {exc}"
             ) from exc
         logger.warning("reading the unit serial record failed twice", exc_info=True)
         if log:
@@ -1582,7 +1616,8 @@ def provision_node(
     Without a profile the write also erases a board-profile record the node holds (the
     sector is erased whole and only the block and the unit serial record are written
     back), so the updater falls back to its default pins with no safe holds; a valid one
-    found by the read is named in a warning first.
+    found by the read is named in a warning first, and when that read failed (a write
+    going on for ``serial`` or ``clear_serial``) a warning says any one there is erased.
 
     If the write or its read-back fails while a serial already on the board was being
     kept, the log names that serial, so it can be written back with ``serial``.
@@ -1596,6 +1631,8 @@ def provision_node(
     Raises:
         InvalidNameError, InvalidCanIdError, InvalidProfileError: bad names/IDs, a bad
             serial or a bad profile record, before any hardware I/O.
+        SerialRefusedError: a ``serial`` together with ``clear_serial``, before any
+            hardware I/O.
         FlasherError: a valid partition table without a cancfg partition.
         FlashFailedError: the board did not reach download mode, esptool failed, the
             start of cancfg could not be read (with a profile; without one only when no
@@ -1614,6 +1651,7 @@ def provision_node(
     # Fail fast on bad names/IDs, a bad serial and on either record before touching hardware.
     block = build_config_block(manufacturer, product, boot_cmd_id, boot_reply_id)
     validate_serial(serial or "")
+    _refuse_serial_with_clear(serial, clear_serial)
     if profile is not None:
         for candidate in (PROFILE_VERSION_V1, PROFILE_VERSION_V2):
             build_cancfg_image(block, profile.record_for(candidate), candidate)
@@ -1637,16 +1675,21 @@ def provision_node(
         )
         serial_record = _serial_record_to_write(_serial_record_in(head), serial, log, clear_serial)
         image = block if serial_record is None else with_serial_record(block, serial_record)
-        profile_on_board = b"" if head is None else head[PROFILE_RECORD_OFFSET:]
-        if log and parse_profile_record(profile_on_board) is not None:
+        if log and head is None:
+            # The failed read could not show a board-profile record, but the erase takes it.
+            log(
+                "WARNING: the board-profile record on the board could not be read either; "
+                "this write erases any one there (its TWAI pins and safe pin holds), and the "
+                "updater will then use its defaults"
+            )
+        elif log and head and parse_profile_record(head[PROFILE_RECORD_OFFSET:]) is not None:
             log(
                 "WARNING: this write erases the board-profile record on the board (its TWAI "
                 "pins and safe pin holds); the updater will use its defaults"
             )
 
     if log:
-        content = "DFU config block and unit serial record" if serial_record else "DFU config block"
-        log(f"Writing {content} ({len(image)} bytes) @ 0x{offset:X}")
+        log(f"Writing {_config_content(serial_record)} ({len(image)} bytes) @ 0x{offset:X}")
     with _naming_a_kept_serial_on_failure(serial_record, serial, log):
         with tempfile.TemporaryDirectory() as tmp:
             image_path = Path(tmp) / "cancfg.bin"
@@ -2043,6 +2086,7 @@ def flash_solo(
         FileNotFoundError, FlasherError: ``app`` is missing, not an ESP image, or larger
             than the layout's ota_0 slot.
         InvalidNameError: ``manufacturer`` or ``serial`` violates its contract.
+        SerialRefusedError: a ``serial`` together with ``clear_serial``.
         FlashFailedError: the board did not reach download mode, esptool failed, the
             start of cancfg could not be read and no ``serial`` or ``clear_serial``
             replaces the record, or the cancfg read-back differs.
@@ -2067,6 +2111,7 @@ def flash_solo(
     block = profile.config_block(manufacturer)
     cancfg = build_cancfg_image(block, record, record_version)
     validate_serial(serial or "")
+    _refuse_serial_with_clear(serial, clear_serial)
 
     def _log(msg: str) -> None:
         if log is not None:
