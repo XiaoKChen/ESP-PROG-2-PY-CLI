@@ -14,18 +14,19 @@ out both for the RA4M1 data flash; with_serial_record places the record for eith
 
 Owns:        the block layout, CONFIG_ADDRESS, DEVICE_CAN_IDS (the single source of truth for
              known devices and their fixed CAN ID pairs; DEVICE_NAMES derives from its keys),
-             the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout
-             and its offset, the RA4M1 data-flash image that holds block and record, the rule
-             a new serial must pass (validate_serial), the unit naming scheme it is checked
-             against (serial_follows_scheme), the last RA4M1 bootloader and ESP32 updater
+             the provisioning defaults (DEFAULT_MANUFACTURER); the unit serial record layout,
+             its offset and what a cleared one holds (ERASED_SERIAL_RECORD), the RA4M1
+             data-flash image that holds block and record, the rule a new serial must pass
+             (validate_serial), the unit naming scheme it is checked against
+             (serial_follows_scheme), the last RA4M1 bootloader and ESP32 updater
              releases that do not report the serial (LAST_RA4M1_RELEASE_WITHOUT_SERIAL,
              LAST_ESP32_RELEASE_WITHOUT_SERIAL), and how much of the serial an ESP32
              updater's USB serial number carries (NODE_USB_SERIAL_MAX_LEN).
 Not here:    programming and read-back verification of the block (flasher.py); the bootloader's
              own default CAN IDs (it owns 0x79E/0x79F — they are only mirrored here for help
              text and the decoder's fallback); reading the block off a device (flasher.py);
-             which flash paths write a serial, and keeping the one already on a board
-             (flasher.py, cli.py); the ESP32 cancfg image the record shares with the
+             which flash paths write a serial, and keeping or clearing the one already on
+             a board (flasher.py, cli.py); the ESP32 cancfg image the record shares with the
              board-profile record (board_profile.py).
 Invariants:  FROZEN CONTRACT — the layout, magic, version, CRC, CONFIG_ADDRESS and field limits
              are shared byte-for-byte with the bootloader that reads this block. Do not change
@@ -127,6 +128,8 @@ SERIAL_RECORD_OFFSET: Final[int] = 0x100
 SERIAL_RECORD_MAGIC: Final[int] = 0xDF5E71A1
 SERIAL_RECORD_VERSION: Final[int] = 1
 SERIAL_RECORD_SIZE: Final[int] = 44
+# Not part of the contract. A cleared record: erased flash, which reads as no serial.
+ERASED_SERIAL_RECORD: Final[bytes] = bytes([_PAD_BYTE]) * SERIAL_RECORD_SIZE
 # The firmware's SERIAL_RECORD_STR_MAX: the record's own limit, apart from the names'.
 MAX_SERIAL_LEN: Final[int] = 32
 # magic, version, serial_len, reserved.
