@@ -9,4 +9,4 @@ Not here:    flashing logic (flasher.py), CLI parsing (cli.py), the TUI (app.py)
 Depends on:  nothing.
 """
 
-__version__ = "4.1.0"
+__version__ = "4.2.0"
